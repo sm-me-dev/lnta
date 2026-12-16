@@ -92,6 +92,11 @@ type RunSummary struct {
 	Error               string               `json:"error,omitempty"`
 	Plan                string               `json:"plan,omitempty"`
 	ExitCode            int                  `json:"exit_code"`
+	ModelRequests       int                  `json:"model_requests"`
+	DurationMs          int64                `json:"duration_ms"`
+	FirstTokenMs        int64                `json:"first_token_ms"`
+	CachedTokens        int                  `json:"cached_tokens"`
+	ReasoningTokens     int                  `json:"reasoning_tokens"`
 }
 
 // summaryPath returns the summary.json path for a run id.
@@ -277,6 +282,37 @@ func (c *RunSummaryCollector) SetExitCode(code int) {
 	c.summary.ExitCode = code
 }
 
+// RecordModelRequest increments the per-run provider request count.
+func (c *RunSummaryCollector) RecordModelRequest() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.summary.ModelRequests++
+}
+
+// RecordFirstToken records the latency to the first non-empty response delta.
+func (c *RunSummaryCollector) RecordFirstToken(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.summary.FirstTokenMs == 0 {
+		c.summary.FirstTokenMs = d.Milliseconds()
+	}
+}
+
+// RecordTokenDetails records provider-reported cached and reasoning tokens.
+func (c *RunSummaryCollector) RecordTokenDetails(cached, reasoning int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.summary.CachedTokens += cached
+	c.summary.ReasoningTokens += reasoning
+}
+
+// SetDuration records the total run duration.
+func (c *RunSummaryCollector) SetDuration(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.summary.DurationMs = d.Milliseconds()
+}
+
 // Snapshot returns a copy of the current summary.
 func (c *RunSummaryCollector) Snapshot() *RunSummary {
 	c.mu.Lock()
@@ -303,6 +339,11 @@ func (c *RunSummaryCollector) Snapshot() *RunSummary {
 		Error:               c.summary.Error,
 		Plan:                c.summary.Plan,
 		ExitCode:            c.summary.ExitCode,
+		ModelRequests:       c.summary.ModelRequests,
+		DurationMs:          c.summary.DurationMs,
+		FirstTokenMs:        c.summary.FirstTokenMs,
+		CachedTokens:        c.summary.CachedTokens,
+		ReasoningTokens:     c.summary.ReasoningTokens,
 	}
 }
 

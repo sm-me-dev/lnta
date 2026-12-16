@@ -23,8 +23,8 @@ func TestValidateEmbeddedPacks(t *testing.T) {
 	}
 
 	// All test packs should pass validation
-	if len(results) != 4 {
-		t.Fatalf("expected 4 test packs, got %d", len(results))
+	if len(results) != 5 {
+		t.Fatalf("expected 5 test packs, got %d", len(results))
 	}
 
 	for _, r := range results {

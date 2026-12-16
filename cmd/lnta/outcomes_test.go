@@ -26,6 +26,21 @@ func TestRenderResultDoesNotCertifyUnverifiedOrBlockedOutcomes(t *testing.T) {
 	}
 }
 
+func TestRenderResultSanitizesPackVerificationCommand(t *testing.T) {
+	pack := packs.Pack{VerifyCmd: "printf '\x1b[31mred\x1b[0m'"}
+	got := renderResult("TASK_COMPLETE: done\nverified_targets: /tmp/safe", "run-test", pack)
+	if strings.Contains(got, "\x1b[31m") || strings.Contains(got, "\x1b[0m") {
+		t.Fatalf("verification receipt contains raw terminal control sequences: %q", got)
+	}
+}
+
+func TestResultSummaryForDisplayKeepsSummaryAndHidesInternalReceiptFields(t *testing.T) {
+	got := resultSummaryForDisplay("TASK_COMPLETE: Top findings\n\n- First detail\n- Second detail\nverified_targets: /tmp/result\nverification_notes: internal verifier output")
+	if got != "Top findings\n\n- First detail\n- Second detail" {
+		t.Fatalf("display summary = %q", got)
+	}
+}
+
 func TestNextRunIDIsUniqueWithinChatSession(t *testing.T) {
 	first := nextRunID()
 	second := nextRunID()

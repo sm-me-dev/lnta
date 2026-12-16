@@ -24,12 +24,18 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sashabaranov/go-openai"
 	"github.com/sm-me-dev/lnta/internal/audit"
 	"github.com/sm-me-dev/lnta/internal/packs"
 	"github.com/sm-me-dev/lnta/internal/sandbox"
 	"github.com/sm-me-dev/lnta/internal/transport"
+)
+
+const (
+	maxInspectCommands      = 4
+	maxBatchedInspectOutput = 64 << 10
 )
 
 // Tool is a strictly typed, JSON-schema-validated tool the LLM may call.
@@ -85,13 +91,14 @@ func CoreTools() []Tool {
 	return []Tool{
 		{
 			Name:        "inspect_system",
-			Description: "Read-only inspection. Use scope=project with a full shell command for paths inside the active project. Use scope=host for requested paths outside the project, with a specific read-only shell command that checks only locations relevant to the request instead of crawling unrelated directories. For RAM/process RSS diagnostics, use scope=host with query=ram and no command; this typed query reads /proc/meminfo and /proc/<pid>/stat only, never process arguments or environments. Host commands run in a read-only sandbox without scanning the project tree. Project inspection remains sandboxed and fails closed if the project scan is incomplete.",
+			Description: "Read-only inspection. Use scope=project with a full shell command for paths inside the active project. Use scope=host for requested paths outside the project, with a specific read-only shell command that checks only locations relevant to the request instead of crawling unrelated directories. Batch up to four independent commands in commands; do not batch commands that depend on each other's output. For RAM/process RSS diagnostics, use scope=host with query=ram and no command; this typed query reads /proc/meminfo and /proc/<pid>/stat only, never process arguments or environments. Host commands run in a read-only sandbox without scanning the project tree. Project inspection remains sandboxed and fails closed if the project scan is incomplete.",
 			Parameters: jsonSchema(`{
 				"type": "object",
 				"properties": {
 					"scope": {"type": "string", "enum": ["project", "host"], "description": "Inspection boundary. Defaults to project for compatibility."},
 					"query": {"type": "string", "enum": ["ram"], "description": "Typed host RAM query. Use only with scope=host and omit command."},
 					"command": {"type": "string", "description": "A specific read-only shell command. Required for project inspection and host inspection except the typed host RAM query."},
+					"commands": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string"}, "description": "Up to four independent read-only commands, executed separately in order within the same sandbox boundary. Do not include dependent commands."},
 					"cwd": {"type": "string", "description": "Working directory for a command. For host scope, use the narrowest relevant existing directory."},
 					"reason": {"type": "string", "description": "Why this inspection is needed."}
 				},
@@ -164,18 +171,55 @@ func toolByName(tools []Tool) map[string]Tool {
 // --- Tool implementations ---------------------------------------------------
 
 type inspectInput struct {
-	Scope   string `json:"scope"`
-	Query   string `json:"query"`
-	Command string `json:"command"`
-	Cmd     string `json:"cmd"` // common alias produced by some LLMs
-	CWD     string `json:"cwd"`
-	Reason  string `json:"reason"`
+	Scope    string   `json:"scope"`
+	Query    string   `json:"query"`
+	Command  string   `json:"command"`
+	Cmd      string   `json:"cmd"` // common alias produced by some LLMs
+	Commands []string `json:"commands"`
+	CWD      string   `json:"cwd"`
+	Reason   string   `json:"reason"`
 }
 
 func inspectSystem(ctx context.Context, args json.RawMessage, deps ToolDeps) (string, error) {
 	var in inspectInput
 	if err := json.Unmarshal(args, &in); err != nil {
 		return "", fmt.Errorf("inspect_system: invalid args: %w", err)
+	}
+	if len(in.Commands) > 0 {
+		if in.Command != "" || in.Cmd != "" || in.Query != "" {
+			return "", fmt.Errorf("inspect_system: commands cannot be combined with command, cmd, or query")
+		}
+		if len(in.Commands) > maxInspectCommands {
+			return "", fmt.Errorf("inspect_system: at most %d commands are allowed", maxInspectCommands)
+		}
+		var b strings.Builder
+		for i, command := range in.Commands {
+			if strings.TrimSpace(command) == "" {
+				return "", fmt.Errorf("inspect_system: command %d is empty", i+1)
+			}
+			child := in
+			child.Commands = nil
+			child.Command = command
+			child.Cmd = ""
+			encoded, err := json.Marshal(child)
+			if err != nil {
+				return "", fmt.Errorf("inspect_system: encode command %d: %w", i+1, err)
+			}
+			result, err := inspectSystem(ctx, encoded, deps)
+			if i > 0 {
+				b.WriteString("\n")
+			}
+			fmt.Fprintf(&b, "--- read-only check %d ---\n", i+1)
+			if err != nil {
+				fmt.Fprintf(&b, "TOOL_ERROR: %v\n", err)
+			} else {
+				b.WriteString(result)
+			}
+			if b.Len() >= maxBatchedInspectOutput {
+				return truncateInspectOutput(b.String(), maxBatchedInspectOutput), nil
+			}
+		}
+		return b.String(), nil
 	}
 	if in.Command == "" && in.Cmd != "" {
 		in.Command = in.Cmd
@@ -185,7 +229,7 @@ func inspectSystem(ctx context.Context, args json.RawMessage, deps ToolDeps) (st
 	}
 	if in.Scope == "host" {
 		if in.Query == "ram" {
-			if in.Command != "" || in.Cmd != "" {
+			if in.Command != "" || in.Cmd != "" || len(in.Commands) > 0 {
 				return "", fmt.Errorf("inspect_system: host RAM query does not accept a command")
 			}
 			if deps.Executor != nil && deps.Executor.IsRemote() {
@@ -306,6 +350,21 @@ func inspectSystem(ctx context.Context, args json.RawMessage, deps ToolDeps) (st
 	}
 
 	return b.String(), nil
+}
+
+func truncateInspectOutput(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const suffix = "\n[batched inspection output truncated]"
+	limit := maxBytes - len(suffix)
+	if limit < 0 {
+		limit = 0
+	}
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + suffix
 }
 
 type writeInput struct {
@@ -668,7 +727,7 @@ func completeTask(ctx context.Context, args json.RawMessage, deps ToolDeps) (str
 			deps.RunCollector.RecordVerification(audit.VerificationRecord{
 				Command:   verifyCmd,
 				ExitCode:  -1,
-				Output:    res.Stderr,
+				Output:    strings.TrimSpace(fmt.Sprintf("%v: %s", err, res.Stderr)),
 				Timestamp: time.Now().UTC(),
 				Passed:    false,
 				Status:    audit.VerificationUnavailable,

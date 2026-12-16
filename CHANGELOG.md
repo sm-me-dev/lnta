@@ -1,5 +1,20 @@
 # Release Notes
 
+## v0.1.10 — 2026-12-16
+
+### Performance
+- Batch up to four independent read-only inspections and avoid repeating fingerprinting and pack routing in CLI runs.
+- Add request, token, timing, and tool metrics to verbose diagnostics and the offline evaluation harness.
+- Add opt-in provider reasoning, verbosity, and streamed usage settings; leave them unset by default for proxy compatibility.
+
+### Terminal UX
+- Replace default runtime detail with a transient phase indicator; show request, timing, token, and tool details only with `--verbose`.
+- Improve Markdown results and verification receipts for narrow terminals, non-TTY output, and terminal-control sanitization.
+
+### Packs and verification
+- Add a network-usage pack that explains when per-application accounting is unavailable.
+- Extend offline eval coverage for batched read-only questions and update the configuration guide.
+
 ## v0.1.9 — 2026-12-16
 
 ### Terminal UX

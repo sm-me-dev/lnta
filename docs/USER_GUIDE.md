@@ -371,12 +371,20 @@ timeout_sec: 120
 max_turns: 12          # Model/tool round trips per task (allowed: 1–24)
 gc_max_runs: 100       # Maximum historical run snapshots to keep
 gc_max_mb: 100         # Maximum snapshot disk storage before background pruning
+# Optional OpenAI-compatible provider request fields; omitted by default.
+reasoning_effort: low  # low | medium | high
+verbosity: low         # low | medium | high
+stream_usage: false    # Ask streaming providers to include exact usage totals
 ```
 
-`max_turns` defaults to 12 (up from 8) and can be set from 1 to 24. LNTA shows
-the current model request and elapsed response time on an interactive terminal.
-For faster runs, describe one concrete goal and let LNTA group related read-only
-checks; it will avoid repeating an inspection when earlier evidence is enough.
+`max_turns` defaults to 12 and can be set from 1 to 24. The optional provider
+fields above are sent only when configured because OpenAI-compatible proxies
+vary in which fields they accept. Leave them unset to preserve the provider's
+defaults. `stream_usage` is opt-in for the same compatibility reason.
+
+Interactive runs show a replaceable phase indicator. Detailed request timing,
+token counts, and tool commands appear only with `--verbose`. LNTA groups up to
+four independent read-only checks in one inspection call when that is useful.
 
 ---
 

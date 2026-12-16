@@ -99,6 +99,20 @@ func (bt *BudgetTracker) RemainingTokens() int {
 	return remaining
 }
 
+// Usage returns cumulative prompt and completion tokens.
+func (bt *BudgetTracker) Usage() (prompt, completion int) {
+	bt.mu.Lock()
+	defer bt.mu.Unlock()
+	return bt.totalPromptTokens, bt.totalCompletionTokens
+}
+
+// MaxTokens returns the configured cumulative token cap for one task.
+func (bt *BudgetTracker) MaxTokens() int {
+	bt.mu.Lock()
+	defer bt.mu.Unlock()
+	return bt.config.MaxTokensPerTask
+}
+
 // IsBudgetExceeded returns true if the token budget has been exceeded.
 func (bt *BudgetTracker) IsBudgetExceeded() bool {
 	bt.mu.Lock()

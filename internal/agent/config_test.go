@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/sm-me-dev/lnta/internal/audit"
@@ -303,4 +304,34 @@ func TestLoadConfigMaxTurns(t *testing.T) {
 			t.Fatalf("MaxTurns = %d, want 12", cfg.MaxTurns)
 		}
 	})
+}
+
+func TestConfigAdvancedProviderOptionsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{
+		BaseURL: "http://127.0.0.1:11434/v1", Model: "qwen2.5-coder",
+		Temperature: defaultTemperature, MaxTokens: defaultMaxTokens,
+		TimeoutSec: defaultTimeoutSec, MaxTurns: defaultMaxTurns,
+		StreamUsage: true, ReasoningEffort: "low", Verbosity: "low",
+	}
+	if err := SaveConfigFile(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadConfigDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.StreamUsage || got.ReasoningEffort != "low" || got.Verbosity != "low" {
+		t.Fatalf("provider options did not round-trip: %+v", got)
+	}
+}
+
+func TestConfigAdvancedProviderOptionsRejectInvalidValues(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, configFileName), []byte("base_url: http://127.0.0.1:11434/v1\nreasoning_effort: max\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigDir(dir); err == nil || !strings.Contains(err.Error(), "reasoning_effort") {
+		t.Fatalf("invalid reasoning_effort error = %v", err)
+	}
 }

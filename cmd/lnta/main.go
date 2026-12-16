@@ -39,6 +39,7 @@ var (
 	dryRunMode     bool
 	commandOnly    bool
 	jsonOutput     bool
+	verboseOutput  bool
 	sshTarget      string
 	localModelFlag string
 
@@ -200,9 +201,9 @@ func runLocalOllama(prompt string, commandOnly bool) error {
 		}
 	}
 
-	if !commandOnly && !jsonOutput {
-		fmt.Printf("Offline mode: using local Ollama model %s\n", selected)
-		fmt.Printf("Prompt: %s\n\n", prompt)
+	if verboseOutput && !jsonOutput {
+		fmt.Fprintf(os.Stderr, "[verbose] offline mode: using local Ollama model %s\n", shell.SanitizeForDisplay(selected))
+		fmt.Fprintf(os.Stderr, "[verbose] prompt: %s\n", shell.SanitizeForDisplay(prompt))
 	}
 
 	sys, err := fingerprint.Fingerprint()
@@ -222,17 +223,7 @@ func runLocalOllama(prompt string, commandOnly bool) error {
 	}
 	pack := selectedPacks[0]
 
-	// Display environment-specific warnings.
-	if !commandOnly && !jsonOutput {
-		for _, w := range packs.PackEnvironmentWarnings(pack, sys) {
-			fmt.Printf("[env-warning] %s\n", w)
-		}
-	}
-
-	if !commandOnly && !jsonOutput {
-		fmt.Println(ui.StatusLine(pack.ID, "Planning (offline)", "", false))
-		fmt.Println()
-	}
+	printEnvironmentWarnings(pack, sys)
 
 	// Build an OpenAI-compatible client pointed at local Ollama (no API key needed).
 	client, err := agent.NewOllamaClient(selected)
@@ -255,6 +246,11 @@ func runLocalOllama(prompt string, commandOnly bool) error {
 		agent.WithConfig(&agent.Config{Model: selected, BaseURL: ollamaBaseURL}),
 		agent.WithDryRun(dryRunMode),
 		agent.WithExecutor(exec),
+		agent.WithPreparedRun(sys, pack),
+	}
+	observer, progress := runtimeObserver()
+	if observer != nil {
+		opts = append(opts, agent.WithObserver(observer))
 	}
 	if explainMode {
 		opts = append(opts, agent.WithAllowedTools([]string{"inspect_system", "complete_task"}))
@@ -264,8 +260,15 @@ func runLocalOllama(prompt string, commandOnly bool) error {
 
 	ctx, cancel := agent.WithSignalCancellation()
 	defer cancel()
+	if progress != nil {
+		progress.Start()
+		defer progress.Close()
+	}
 
 	result, runErr := o.Run(ctx, prompt, pipeContext, commandOnly || jsonOutput)
+	if progress != nil {
+		progress.Close()
+	}
 	summary := o.RunSummary()
 
 	exitCode := agent.DetermineExitCode(runErr, result, summary)
@@ -425,11 +428,9 @@ var doctorCmd = &cobra.Command{
 	SilenceErrors: true,
 }
 
-var doctorVerbose bool
 var doctorFix bool
 
 func init() {
-	doctorCmd.Flags().BoolVar(&doctorVerbose, "verbose", false, "Verbose output")
 	doctorCmd.Flags().BoolVar(&doctorFix, "generate-apparmor", false, "Show safe guidance for Ubuntu's AppArmor bwrap policy")
 }
 
@@ -533,10 +534,10 @@ func main() {
 		var exitErr *agent.ExitError
 		if errors.As(err, &exitErr) {
 			if !jsonOutput && exitErr.Err != nil {
-				fmt.Fprintln(os.Stderr, exitErr.Err)
+				fmt.Fprintln(os.Stderr, shell.SanitizeForDisplay(exitErr.Err.Error()))
 			}
 		} else if !jsonOutput {
-			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintln(os.Stderr, shell.SanitizeForDisplay(err.Error()))
 		}
 		os.Exit(exitCodeForError(err))
 	}
@@ -605,6 +606,8 @@ func init() {
 		"Explain Mode: disables write_scoped_file and mutate_system so no state can be mutated")
 	rootCmd.PersistentFlags().BoolVar(&dryRunMode, "dry-run", false,
 		"Dry-run mode: print proposed file diffs and commands, block all writes")
+	rootCmd.PersistentFlags().BoolVar(&verboseOutput, "verbose", false,
+		"Show model, timing, token, and tool diagnostics")
 	rootCmd.PersistentFlags().BoolVar(&commandOnly, "command-only", false,
 		"Output only the verified command (for shell widgets)")
 	rootCmd.Flags().BoolVar(&jsonOutput, "json", false,
@@ -616,7 +619,7 @@ func init() {
 			"Optionally provide a prompt to run immediately with the local model.")
 
 	rootCmd.PersistentPreRun = func(cmd *cobra.Command, args []string) {
-		ui.EnforceColorProfile()
+		ui.ConfigureColorProfile(term.IsTerminal(os.Stdout.Fd()))
 	}
 
 	rootCmd.Version = lnta.Version
@@ -675,12 +678,7 @@ func runPrompt(cmd *cobra.Command, args []string) error {
 	}
 	pack := selected[0]
 
-	// Display environment-specific warnings (WSL2, container, headless SSH).
-	if !commandOnly && !jsonOutput {
-		for _, w := range packs.PackEnvironmentWarnings(pack, sys) {
-			fmt.Printf("[env-warning] %s\n", w)
-		}
-	}
+	printEnvironmentWarnings(pack, sys)
 
 	// Build the orchestrator backed by a real LLM client.
 	cfg, err := agent.LoadConfigDir(userConfigDir)
@@ -709,13 +707,6 @@ func runPrompt(cmd *cobra.Command, args []string) error {
 		return agent.NewExitError(agent.ExitCodeGeneralError, fmt.Errorf("llm client: %w", err))
 	}
 
-	// Show progress only after local configuration and client setup succeed. This
-	// keeps first-run failures focused on the exact setup action the user needs.
-	if !commandOnly && !jsonOutput {
-		fmt.Println(ui.StatusLine(pack.ID, "Planning", "", false))
-		fmt.Println()
-	}
-
 	runID := nextRunID()
 	projectRoot, err := sandbox.ResolveProjectRoot(".")
 	if err != nil {
@@ -738,9 +729,8 @@ func runPrompt(cmd *cobra.Command, args []string) error {
 		}
 
 		// Display remote fingerprint for user confirmation
-		if fp := executor.RemoteFingerprint(); fp != nil && !commandOnly && !jsonOutput {
-			fmt.Printf("Connected to %s (%s %s)\n", sshTarget, fp.OSRelease["ID"], fp.OSRelease["VERSION_ID"])
-			fmt.Println()
+		if fp := executor.RemoteFingerprint(); fp != nil && verboseOutput && !jsonOutput {
+			fmt.Fprintf(os.Stderr, "[verbose] connected to %s (%s %s)\n", shell.SanitizeForDisplay(sshTarget), shell.SanitizeForDisplay(fp.OSRelease["ID"]), shell.SanitizeForDisplay(fp.OSRelease["VERSION_ID"]))
 		}
 	} else {
 		executor = transport.NewLocalExecutor(runID, ".", pack.AllowedPaths, projectRoot)
@@ -758,6 +748,11 @@ func runPrompt(cmd *cobra.Command, args []string) error {
 		agent.WithMaxTurns(cfg.MaxTurns),
 		agent.WithDryRun(dryRunMode),
 		agent.WithExecutor(executor),
+		agent.WithPreparedRun(sys, pack),
+	}
+	observer, progress := runtimeObserver()
+	if observer != nil {
+		opts = append(opts, agent.WithObserver(observer))
 	}
 	if explainMode {
 		// Explain Mode: physically remove write_scoped_file and mutate_system so
@@ -769,8 +764,15 @@ func runPrompt(cmd *cobra.Command, args []string) error {
 
 	ctx, cancel := agent.WithSignalCancellation()
 	defer cancel()
+	if progress != nil {
+		progress.Start()
+		defer progress.Close()
+	}
 
 	result, runErr := o.Run(ctx, prompt, pipeContext, commandOnly || jsonOutput)
+	if progress != nil {
+		progress.Close()
+	}
 	summary := o.RunSummary()
 
 	// Determine deterministic exit code
@@ -859,13 +861,13 @@ func renderResult(result string, runID string, pack packs.Pack) string {
 				if targets != "" {
 					changedPaths = strings.Split(targets, ",")
 					for i := range changedPaths {
-						changedPaths[i] = strings.TrimSpace(changedPaths[i])
+						changedPaths[i] = shell.SanitizeForDisplay(strings.TrimSpace(changedPaths[i]))
 					}
 				}
 			}
 		}
 		results = append(results, ui.VerificationResult{
-			Command:  pack.VerifyCmd,
+			Command:  shell.SanitizeForDisplay(pack.VerifyCmd),
 			ExitCode: 0,
 			Output:   "verification gate passed",
 		})
@@ -886,20 +888,50 @@ func renderResult(result string, runID string, pack packs.Pack) string {
 			}
 		}
 		results = append(results, ui.VerificationResult{
-			Command:  pack.VerifyCmd,
+			Command:  shell.SanitizeForDisplay(pack.VerifyCmd),
 			ExitCode: exitCode,
 			Output:   outputMsg,
 		})
 	}
 
-	b.WriteString(titleStyle.Render("## Result"))
+	width, _, widthErr := term.GetSize(os.Stdout.Fd())
+	if widthErr != nil || width < 24 {
+		width = 80
+	}
+	color := term.IsTerminal(os.Stdout.Fd()) && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
+	answer := shell.SanitizeForDisplay(resultSummaryForDisplay(result))
+	renderedAnswer, renderErr := ui.RenderMarkdown(answer, width-4, color)
+	if renderErr != nil {
+		renderedAnswer = answer
+	}
+	b.WriteString(titleStyle.Render("Result"))
 	b.WriteString("\n")
-	b.WriteString(shell.SanitizeForDisplay(result))
+	b.WriteString(renderedAnswer)
 	b.WriteString("\n\n")
-	b.WriteString(ui.VerificationReceipt(status, runID, changedPaths, results))
+	b.WriteString(ui.VerificationReceiptWidth(status, shell.SanitizeForDisplay(runID), changedPaths, results, width))
 	b.WriteString("\n")
 	b.WriteString(mutedStyle.Render("Hint: Run 'lnta undo <run_id>' to revert a previous run."))
 	return b.String()
+}
+
+func resultSummaryForDisplay(result string) string {
+	for _, prefix := range []string{"TASK_COMPLETE:", "TASK_COMPLETE_UNVERIFIED:", "TASK_BLOCKED:", "INSPECT_BLOCKED:"} {
+		if strings.HasPrefix(result, prefix) {
+			lines := strings.Split(strings.TrimSpace(strings.TrimPrefix(result, prefix)), "\n")
+			var summary []string
+			for _, line := range lines {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "verified_targets:") ||
+					strings.HasPrefix(trimmed, "verification_notes:") ||
+					strings.HasPrefix(trimmed, "verification_status:") {
+					break
+				}
+				summary = append(summary, line)
+			}
+			return strings.TrimSpace(strings.Join(summary, "\n"))
+		}
+	}
+	return result
 }
 
 // approveMutation is the single mutate_system approval callback for every
@@ -997,6 +1029,10 @@ func runChat() error {
 		return agent.NewExitError(agent.ExitCodeGeneralError,
 			fmt.Errorf("chat mode does not support --ssh or --local; refusing to run on a different target than requested"))
 	}
+	session, err := newChatSession()
+	if err != nil {
+		return err
+	}
 	fmt.Println("LNTA interactive chat. Type your prompt, or 'exit'/'quit' to leave.")
 	fmt.Println("Commands: /help | /undo <run_id> | /packs | /reset | /exit")
 	fmt.Println()
@@ -1036,7 +1072,7 @@ func runChat() error {
 		if input == "/packs" {
 			router, rerr := packs.NewRouter(lnta.EmbeddedPacks, "packs/*.md", userConfigDir)
 			if rerr != nil {
-				fmt.Printf("load packs: %v\n", rerr)
+				fmt.Printf("load packs: %s\n", safeDiagnostic(rerr.Error(), 512))
 				continue
 			}
 			for _, p := range router.AllPacks() {
@@ -1056,23 +1092,23 @@ func runChat() error {
 		if strings.HasPrefix(input, "/undo ") {
 			runID := strings.TrimSpace(strings.TrimPrefix(input, "/undo"))
 			if runID != filepath.Base(runID) || runID == "." || runID == ".." {
-				fmt.Printf("undo failed: invalid run id %q\n", runID)
+				fmt.Printf("undo failed: invalid run id %q\n", safeDiagnostic(runID, 128))
 				continue
 			}
 			if _, serr := os.Stat(filepath.Join(snapshotRoot(), runID)); serr != nil {
-				fmt.Printf("undo failed: no snapshot for run %q\n", runID)
+				fmt.Printf("undo failed: no snapshot for run %q\n", safeDiagnostic(runID, 128))
 				continue
 			}
 			if err := sandbox.RollbackRun(runID); err != nil {
-				fmt.Printf("undo failed: %v\n", err)
+				fmt.Printf("undo failed: %s\n", safeDiagnostic(err.Error(), 512))
 			} else {
-				fmt.Printf("undone run %q\n", runID)
+				fmt.Printf("undone run %q\n", safeDiagnostic(runID, 128))
 			}
 			continue
 		}
-		result, historyBudget, err := runPromptArgsWithHistory(input, conversation)
+		result, historyBudget, err := runPromptArgsWithHistory(session, input, conversation)
 		if err != nil {
-			fmt.Printf("error: %v\n", err)
+			fmt.Printf("error: %s\n", safeDiagnostic(err.Error(), 512))
 		} else if strings.HasPrefix(result, "TASK_COMPLETE:") || strings.HasPrefix(result, "TASK_COMPLETE_UNVERIFIED:") {
 			conversation = append(conversation, agent.ConversationTurn{User: input, Assistant: result})
 			conversation = agent.BoundConversationHistory(conversation, historyBudget)
@@ -1081,37 +1117,44 @@ func runChat() error {
 	}
 }
 
+type chatSession struct {
+	router *packs.Router
+	cfg    *agent.Config
+	client agent.LLMClient
+}
+
+func newChatSession() (*chatSession, error) {
+	router, err := packs.NewRouter(lnta.EmbeddedPacks, "packs/*.md", userConfigDir)
+	if err != nil {
+		return nil, fmt.Errorf("load packs: %w", err)
+	}
+	cfg, err := agent.LoadConfigDir(userConfigDir)
+	if err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	client, err := agent.NewOpenAIClient(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("llm client: %w", err)
+	}
+	packs.SetDefaultRouter(router)
+	return &chatSession{router: router, cfg: cfg, client: client}, nil
+}
+
 // runPromptArgsWithHistory runs one prompt with bounded session context.
-func runPromptArgsWithHistory(prompt string, history []agent.ConversationTurn) (string, int, error) {
+func runPromptArgsWithHistory(session *chatSession, prompt string, history []agent.ConversationTurn) (string, int, error) {
 	sys, err := fingerprint.Fingerprint()
 	if err != nil {
 		return "", 0, fmt.Errorf("fingerprint: %w", err)
 	}
-	router, err := packs.NewRouter(lnta.EmbeddedPacks, "packs/*.md", userConfigDir)
-	if err != nil {
-		return "", 0, fmt.Errorf("load packs: %w", err)
-	}
-	packs.SetDefaultRouter(router)
-	selected, err := router.SelectPacks(prompt, sys)
+	selected, err := session.router.SelectPacks(prompt, sys)
 	if err != nil {
 		return "", 0, fmt.Errorf("route: %w", err)
 	}
 	pack := selected[0]
 
-	// Display environment-specific warnings (WSL2, container, headless SSH).
-	for _, w := range packs.PackEnvironmentWarnings(pack, sys) {
-		fmt.Printf("[env-warning] %s\n", w)
-	}
-
-	fmt.Println(ui.StatusLine(pack.ID, "Running", "", false))
-	cfg, err := agent.LoadConfigDir(userConfigDir)
-	if err != nil {
-		return "", 0, fmt.Errorf("config: %w", err)
-	}
-	client, err := agent.NewOpenAIClient(cfg)
-	if err != nil {
-		return "", 0, fmt.Errorf("llm client: %w", err)
-	}
+	printEnvironmentWarnings(pack, sys)
+	cfg := session.cfg
+	client := session.client
 	runID := nextRunID()
 	projectRoot, err := sandbox.ResolveProjectRoot(".")
 	if err != nil {
@@ -1130,15 +1173,27 @@ func runPromptArgsWithHistory(prompt string, history []agent.ConversationTurn) (
 		agent.WithDryRun(dryRunMode),
 		agent.WithExecutor(executor),
 		agent.WithConversationHistory(history, cfg.MaxTokens),
+		agent.WithPreparedRun(sys, pack),
+	}
+	observer, progress := runtimeObserver()
+	if observer != nil {
+		opts = append(opts, agent.WithObserver(observer))
 	}
 	if explainMode {
 		// Explain Mode promises no state mutation: honour it in chat too.
 		opts = append(opts, agent.WithAllowedTools([]string{"inspect_system", "complete_task"}))
 	}
-	o := agent.New(client, router, opts...)
+	o := agent.New(client, session.router, opts...)
 	ctx, cancel := agent.WithSignalCancellation()
 	defer cancel()
+	if progress != nil {
+		progress.Start()
+		defer progress.Close()
+	}
 	result, err := o.Run(ctx, prompt, "", false)
+	if progress != nil {
+		progress.Close()
+	}
 	if err != nil {
 		o.SetExitCode(agent.DetermineExitCode(err, result, o.RunSummary()))
 		return "", cfg.MaxTokens, fmt.Errorf("run: %w", err)
@@ -1197,7 +1252,7 @@ func runDoctor(cmd *cobra.Command) error {
 		fmt.Println(generateAppArmorProfile())
 		return nil
 	}
-	return runDoctorChecks(os.Stdout, doctorChecks(), doctorVerbose)
+	return runDoctorChecks(os.Stdout, doctorChecks(), verboseOutput)
 }
 
 // runDoctorChecks runs checks in order, prints their status to w, and returns
@@ -1293,7 +1348,7 @@ func checkLLMConfig() error {
 	if cfg.BaseURL == "" {
 		return errors.New("LNTA_BASE_URL not set")
 	}
-	if doctorVerbose {
+	if verboseOutput {
 		fmt.Printf("    API Key: %s\n", doctorKeyDisplay(cfg.APIKey))
 		fmt.Printf("    Base URL: %s\n", cfg.BaseURL)
 		fmt.Printf("    Model: %s\n", cfg.Model)
@@ -1341,7 +1396,7 @@ func checkLLMConnectivity() error {
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("API returned status %d", resp.StatusCode)
 	}
-	if doctorVerbose {
+	if verboseOutput {
 		fmt.Printf("    Endpoint: %s (status %d)\n", cfg.BaseURL, resp.StatusCode)
 	}
 	return nil
@@ -1349,7 +1404,7 @@ func checkLLMConnectivity() error {
 
 func checkKernelSandbox() error {
 	probe, probeErr := sandbox.ProbeBwrap(3 * time.Second)
-	if doctorVerbose {
+	if verboseOutput {
 		if probe.Path == "" {
 			fmt.Println("    bwrap: not found in PATH")
 		} else {
@@ -1371,13 +1426,13 @@ func checkKernelSandbox() error {
 	}
 
 	apparmorRestrict, err := readSysctl("kernel.apparmor_restrict_unprivileged_userns")
-	if err == nil && doctorVerbose {
+	if err == nil && verboseOutput {
 		fmt.Printf("    kernel.apparmor_restrict_unprivileged_userns: %s\n", apparmorRestrict)
 	}
 	usernsClone, usernsErr := readSysctl("kernel.unprivileged_userns_clone")
 	usernsMax, usernsMaxErr := readSysctl("user.max_user_namespaces")
 	profiles, profileErr := readAppArmorProfiles()
-	if doctorVerbose {
+	if verboseOutput {
 		if usernsErr == nil {
 			fmt.Printf("    kernel.unprivileged_userns_clone: %s\n", usernsClone)
 		}
@@ -1391,7 +1446,7 @@ func checkKernelSandbox() error {
 		}
 	}
 	landlockErr := sandbox.ProbeLandlockExecution(3 * time.Second)
-	if doctorVerbose {
+	if verboseOutput {
 		if landlockErr != nil {
 			fmt.Printf("    Landlock execution probe: unavailable (%v)\n", landlockErr)
 		} else {
@@ -1412,7 +1467,7 @@ func checkKernelSandbox() error {
 		}
 		return fmt.Errorf("%s (Bubblewrap: %s; Landlock: %v)", status, bwrapDiagnosis, landlockErr)
 	}
-	if doctorVerbose {
+	if verboseOutput {
 		fmt.Printf("    %s\n", status)
 	}
 	return nil
@@ -1507,7 +1562,7 @@ func checkValidators() error {
 	for _, v := range required {
 		if _, err := exec.LookPath(v); err != nil {
 			missing = append(missing, v)
-		} else if doctorVerbose {
+		} else if verboseOutput {
 			fmt.Printf("    %s: found\n", v)
 		}
 	}
@@ -1528,7 +1583,7 @@ func checkRecommendedValidators() error {
 	for _, v := range recommended {
 		if _, err := exec.LookPath(v); err != nil {
 			missing = append(missing, v)
-		} else if doctorVerbose {
+		} else if verboseOutput {
 			fmt.Printf("    %s: found\n", v)
 		}
 	}

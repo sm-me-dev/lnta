@@ -112,6 +112,73 @@ func TestInspectSystemSchemaDoesNotRequireACommandForHostRAM(t *testing.T) {
 	}
 }
 
+func TestInspectSystemBatchesIndependentCommandsThroughExecutor(t *testing.T) {
+	executor := &failingReadExecutor{result: sandbox.CommandResult{Stdout: "ok\n", ExitCode: 0}}
+	result, err := inspectSystem(context.Background(), mustMarshal(map[string]any{
+		"scope": "project", "commands": []string{"printf one", "printf two", "printf three"},
+		"reason": "independent read-only checks",
+	}), ToolDeps{Executor: executor, ProjectRoot: "/project", CWD: "/project"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if executor.calls != 3 {
+		t.Fatalf("executor calls = %d, want 3", executor.calls)
+	}
+	for i := 1; i <= 3; i++ {
+		if !strings.Contains(result, fmt.Sprintf("--- read-only check %d ---", i)) {
+			t.Errorf("batch output missing check %d: %q", i, result)
+		}
+	}
+}
+
+func TestDecodeBatchedInspectArgumentsAreBoundedAndExclusive(t *testing.T) {
+	valid := `{"scope":"host","commands":["ss -tulpn","ip -s link"]}`
+	if err := decodeToolArgs("inspect_system", valid); err != nil {
+		t.Fatalf("valid batch rejected: %v", err)
+	}
+	for _, raw := range []string{
+		`{"scope":"project","commands":["a","b","c","d","e"]}`,
+		`{"scope":"project","commands":["a"],"command":"b"}`,
+		`{"scope":"host","query":"ram","commands":["ps"]}`,
+		`{"scope":"project","commands":["  "]}`,
+	} {
+		if err := decodeToolArgs("inspect_system", raw); err == nil {
+			t.Errorf("invalid batch accepted: %s", raw)
+		}
+	}
+}
+
+func TestOptionalProviderParametersAreSentOnlyWhenConfigured(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  *Config
+		want bool
+	}{
+		{name: "compatibility defaults", cfg: &Config{Model: "proxy-model"}},
+		{name: "explicit opt-in", cfg: &Config{Model: "reasoning-model", ReasoningEffort: "low", Verbosity: "low", StreamUsage: true}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockLLM{scenarios: [][]openai.ChatCompletionStreamResponse{{{
+				Choices: []openai.ChatCompletionStreamChoice{{
+					FinishReason: openai.FinishReasonStop,
+					Delta:        openai.ChatCompletionStreamChoiceDelta{Content: "unverified"},
+				}},
+			}}}}
+			o := New(mock, nil, WithConfig(tc.cfg))
+			_, _ = o.runLoop(context.Background(), "system", "prompt", packs.Pack{})
+			requests := mock.requestsCopy()
+			if len(requests) != 1 {
+				t.Fatalf("provider requests = %d, want 1", len(requests))
+			}
+			req := requests[0]
+			got := req.ReasoningEffort == "low" && req.Verbosity == "low" && req.StreamOptions != nil && req.StreamOptions.IncludeUsage
+			if got != tc.want {
+				t.Fatalf("optional fields present = %v, request = %+v", got, req)
+			}
+		})
+	}
+}
+
 func outcomeTestRouter(t *testing.T, dir, id, trigger string) *packs.Router {
 	t.Helper()
 	content := fmt.Sprintf("---\nid: %s\nname: Test Pack\ntriggers:\n  - %s\ncontext_cmd: true\nverify_cmd: true\nallowed_paths: []\n---\n# Test\n", id, trigger)

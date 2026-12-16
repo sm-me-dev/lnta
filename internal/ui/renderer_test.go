@@ -3,7 +3,35 @@ package ui
 import (
 	"strings"
 	"testing"
+
+	"github.com/mattn/go-runewidth"
 )
+
+func TestVerificationReceiptFitsNarrowWidth(t *testing.T) {
+	got := VerificationReceiptWidth(ReceiptCompleted, "run-example-123", []string{"~/some/long/path/with/a/界.desktop"}, []VerificationResult{{
+		Command: "desktop-file-validate ~/some/long/path/with/a/界.desktop", ExitCode: 0,
+	}}, 32)
+	for i, line := range strings.Split(got, "\n") {
+		if width := runewidth.StringWidth(line); width > 32 {
+			t.Errorf("line %d is %d cells wide (max 32): %q", i+1, width, line)
+		}
+	}
+}
+
+func TestRenderMarkdownPlainOutputWrapsAndOmitsColor(t *testing.T) {
+	got, err := RenderMarkdown("# Result\n\nA long result with useful details about the inspection and its limits.", 28, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got, "\x1b[") {
+		t.Fatalf("plain markdown renderer emitted ANSI color: %q", got)
+	}
+	for i, line := range strings.Split(got, "\n") {
+		if width := runewidth.StringWidth(line); width > 28 {
+			t.Errorf("line %d is %d cells wide (max 28): %q", i+1, width, line)
+		}
+	}
+}
 
 func TestEnforceColorProfileNoColor(t *testing.T) {
 	// Set NO_COLOR=1

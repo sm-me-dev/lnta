@@ -11,7 +11,9 @@ import (
 	"os"
 	"strings"
 
+	"charm.land/glamour/v2"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 	"github.com/muesli/termenv"
 )
 
@@ -21,6 +23,16 @@ func EnforceColorProfile() {
 	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		lipgloss.SetColorProfile(termenv.Ascii)
 	}
+}
+
+// ConfigureColorProfile disables styling when output is redirected, NO_COLOR
+// is set, or TERM=dumb. Otherwise it respects the terminal's color profile.
+func ConfigureColorProfile(tty bool) {
+	if !tty || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		lipgloss.SetColorProfile(termenv.Ascii)
+		return
+	}
+	lipgloss.SetColorProfile(termenv.EnvColorProfile())
 }
 
 // ResetColorProfile resets the color profile based on the current environment.
@@ -178,6 +190,31 @@ func RenderDiff(diff string) string {
 	return b.String()
 }
 
+// RenderMarkdown formats untrusted assistant text for a terminal. The caller
+// must sanitize control and bidi characters before passing content here.
+func RenderMarkdown(content string, width int, color bool) (string, error) {
+	if width < 20 {
+		width = 20
+	}
+	style := "notty"
+	if color {
+		style = "dark"
+	}
+	renderer, err := glamour.NewTermRenderer(
+		glamour.WithWordWrap(width),
+		glamour.WithStandardStyle(style),
+	)
+	if err != nil {
+		return content, err
+	}
+	defer renderer.Close()
+	out, err := renderer.Render(content)
+	if err != nil {
+		return content, err
+	}
+	return strings.TrimSpace(out), nil
+}
+
 // ---------------------------------------------------------------------------
 // Verification Receipt
 // ---------------------------------------------------------------------------
@@ -218,6 +255,15 @@ const (
 //	║  Verified : desktop-file-validate "..." (exit 0)         ║
 //	╚═══════════════════════════════════════════════════════════╝
 func VerificationReceipt(status ReceiptStatus, runID string, changedPaths []string, results []VerificationResult) string {
+	return VerificationReceiptWidth(status, runID, changedPaths, results, 80)
+}
+
+// VerificationReceiptWidth renders a compact receipt that fits the requested
+// terminal width, including wide Unicode text.
+func VerificationReceiptWidth(status ReceiptStatus, runID string, changedPaths []string, results []VerificationResult, width int) string {
+	if width < 24 {
+		width = 24
+	}
 	// Determine status style.
 	var statusLabel string
 	var statusSt lipgloss.Style
@@ -244,45 +290,103 @@ func VerificationReceipt(status ReceiptStatus, runID string, changedPaths []stri
 		BorderForeground(lipgloss.Color("12")).
 		Padding(0, 1).
 		MarginTop(1).
-		MarginBottom(1)
+		MarginBottom(1).
+		Width(width - 4)
 
 	var lines []string
-	lines = append(lines, labelStyle.Render("VERIFICATION RECEIPT"))
-	lines = append(lines, fmt.Sprintf("%s  %s", labelStyle.Render("Status   :"), statusSt.Render(statusLabel)))
-	lines = append(lines, fmt.Sprintf("%s  %s", labelStyle.Render("Run ID   :"), runID))
-	lines = append(lines, fmt.Sprintf("%s  Run 'lnta undo %s' to revert", mutedStyle.Render("           :"), runID))
+	lines = append(lines, titleStyle.Render("Verification"))
+	lines = append(lines, wrapReceiptField("Status", statusLabel, statusSt, width-8)...)
+	lines = append(lines, wrapReceiptField("Run", runID, lipgloss.NewStyle(), width-8)...)
 
 	if len(changedPaths) > 0 {
-		paths := strings.Join(changedPaths, "\n                  ")
-		lines = append(lines, fmt.Sprintf("%s  %s", labelStyle.Render("Changed  :"), paths))
+		for _, path := range changedPaths {
+			lines = append(lines, wrapReceiptField("Changed", path, lipgloss.NewStyle(), width-8)...)
+		}
 	} else {
-		lines = append(lines, fmt.Sprintf("%s  (none)", labelStyle.Render("Changed  :")))
+		lines = append(lines, wrapReceiptField("Changed", "(none)", lipgloss.NewStyle(), width-8)...)
 	}
 
 	if len(results) > 0 {
 		for _, r := range results {
 			ok := r.ExitCode == 0
-			st := okStyle
+			value := fmt.Sprintf("%s (exit %d)", r.Command, r.ExitCode)
+			if r.Output != "" {
+				value += " — " + strings.TrimSpace(r.Output)
+			}
+			st := lipgloss.NewStyle()
 			if !ok {
 				st = errStyle
 			}
-			out := r.Output
-			if out != "" {
-				out = " — " + strings.TrimSpace(out)
-			}
-			lines = append(lines, fmt.Sprintf("%s  %s (exit %d)%s",
-				labelStyle.Render("Verified :"),
-				st.Render(r.Command),
-				r.ExitCode,
-				out,
-			))
+			lines = append(lines, wrapReceiptField("Verified", value, st, width-8)...)
 		}
 	} else {
-		lines = append(lines, fmt.Sprintf("%s  (no verification commands executed)", labelStyle.Render("Verified :")))
+		lines = append(lines, wrapReceiptField("Verified", "(no verification commands executed)", lipgloss.NewStyle(), width-8)...)
 	}
+	lines = append(lines, mutedStyle.Render("Undo: lnta undo "+runID))
 
 	content := strings.Join(lines, "\n")
 	return box.Render(content)
+}
+
+func wrapReceiptField(label, value string, valueStyle lipgloss.Style, width int) []string {
+	if width < 12 {
+		width = 12
+	}
+	prefix := label + ": "
+	available := width - runewidth.StringWidth(prefix)
+	if available < 8 {
+		out := []string{labelStyle.Render(label + ":")}
+		for _, line := range wrapDisplayText(value, width-2) {
+			out = append(out, "  "+valueStyle.Render(line))
+		}
+		return out
+	}
+	wrapped := wrapDisplayText(value, available)
+	if len(wrapped) == 0 {
+		wrapped = []string{""}
+	}
+	lines := []string{labelStyle.Render(prefix) + valueStyle.Render(wrapped[0])}
+	for _, line := range wrapped[1:] {
+		lines = append(lines, strings.Repeat(" ", runewidth.StringWidth(prefix))+valueStyle.Render(line))
+	}
+	return lines
+}
+
+func wrapDisplayText(value string, width int) []string {
+	if width < 1 {
+		width = 1
+	}
+	var lines []string
+	for _, paragraph := range strings.Split(value, "\n") {
+		words := strings.Fields(paragraph)
+		if len(words) == 0 {
+			lines = append(lines, "")
+			continue
+		}
+		line := ""
+		for _, word := range words {
+			if line != "" && runewidth.StringWidth(line)+1+runewidth.StringWidth(word) <= width {
+				line += " " + word
+				continue
+			}
+			if line != "" {
+				lines = append(lines, line)
+			}
+			for runewidth.StringWidth(word) > width {
+				part := runewidth.Truncate(word, width, "")
+				if part == "" {
+					break
+				}
+				lines = append(lines, part)
+				word = strings.TrimPrefix(word, part)
+			}
+			line = word
+		}
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
 }
 
 // ---------------------------------------------------------------------------

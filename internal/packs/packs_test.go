@@ -94,6 +94,20 @@ func TestSelectPacksNetworkPorts(t *testing.T) {
 	}
 }
 
+func TestSelectPacksNetworkUsage(t *testing.T) {
+	r, err := NewRouter(testEmbedFS, "testdata/*.md", "")
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	selected, err := r.SelectPacks("find top 5 apps that spend the highest network data", fingerprint.SystemContext{})
+	if err != nil {
+		t.Fatalf("SelectPacks: %v", err)
+	}
+	if len(selected) == 0 || selected[0].ID != "network-usage" {
+		t.Fatalf("expected network-usage pack, got %v", selected)
+	}
+}
+
 func TestSelectPacksFallbackGeneralDiagnostics(t *testing.T) {
 	r, err := NewRouter(testEmbedFS, "testdata/*.md", "")
 	if err != nil {

@@ -13,11 +13,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/charmbracelet/x/term"
 	"github.com/sashabaranov/go-openai"
 	"github.com/sm-me-dev/lnta/internal/audit"
 	"github.com/sm-me-dev/lnta/internal/fingerprint"
@@ -69,7 +69,8 @@ type Orchestrator struct {
 	maxTurns    int
 	dryRun      bool
 
-	sysCtx fingerprint.SystemContext
+	sysCtx   fingerprint.SystemContext
+	prepared *preparedRun
 
 	// Executor for command execution (local or SSH)
 	executor transport.TargetExecutor
@@ -83,6 +84,11 @@ type Orchestrator struct {
 	mutations     map[string]struct{}
 	history       []ConversationTurn
 	historyBudget int
+
+	observer            Observer
+	stats               Stats
+	runStarted          time.Time
+	runFinishedDuration time.Duration
 }
 
 // ConversationTurn is a completed user/assistant exchange retained by chat mode.
@@ -93,6 +99,20 @@ type ConversationTurn struct {
 
 // Option configures an Orchestrator.
 type Option func(*Orchestrator)
+
+type preparedRun struct {
+	system fingerprint.SystemContext
+	pack   packs.Pack
+}
+
+// WithPreparedRun supplies a system fingerprint and pack already selected by
+// the CLI, avoiding duplicate fingerprinting and routing within one run.
+func WithPreparedRun(system fingerprint.SystemContext, pack packs.Pack) Option {
+	pack.AllowedPaths = append([]string(nil), pack.AllowedPaths...)
+	pack.RequiredBins = append([]string(nil), pack.RequiredBins...)
+	pack.Triggers = append([]string(nil), pack.Triggers...)
+	return func(o *Orchestrator) { o.prepared = &preparedRun{system: system, pack: pack} }
+}
 
 // WithRunID sets the run identifier used for snapshots and audit logs.
 func WithRunID(id string) Option {
@@ -273,32 +293,54 @@ func New(client LLMClient, router *packs.Router, opts ...Option) *Orchestrator {
 // It returns a human-readable summary of the outcome. If the context is
 // cancelled (SIGINT / Ctrl+C), it returns immediately with a cancellation
 // error.
-func (o *Orchestrator) Run(ctx context.Context, prompt string, pipeContext string, commandOnly bool) (string, error) {
+func (o *Orchestrator) Run(ctx context.Context, prompt string, pipeContext string, commandOnly bool) (result string, err error) {
+	o.beginRun()
+	defer func() { o.finishRun(result, err) }()
+
 	o.commandOnly = commandOnly
 	o.budgetTracker.Reset()
 	o.mutations = make(map[string]struct{})
-	// Step 1: Collect SystemContext (<5ms).
-	start := time.Now()
-	sysCtx, err := fingerprint.Fingerprint()
-	if err != nil {
-		return "", fmt.Errorf("fingerprint: %w", err)
+	var sysCtx fingerprint.SystemContext
+	var pack packs.Pack
+	var routedIn time.Duration
+	if o.prepared != nil {
+		sysCtx, pack = o.prepared.system, o.prepared.pack
+		o.observe(Event{Kind: EventPhase, Phase: "Preparing context"})
+	} else {
+		// Library callers without prepared context retain the original behavior.
+		o.observe(Event{Kind: EventPhase, Phase: "Gathering context"})
+		start := time.Now()
+		var err error
+		sysCtx, err = fingerprint.Fingerprint()
+		if err != nil {
+			return "", fmt.Errorf("fingerprint: %w", err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Millisecond {
+			o.observe(Event{Kind: EventVerbose, Detail: fmt.Sprintf("fingerprint took %s (>5ms)", elapsed)})
+		}
+		routeStart := time.Now()
+		if o.router == nil {
+			return "", fmt.Errorf("route: no instruction pack router configured")
+		}
+		selected, err := o.router.SelectPacks(prompt, sysCtx)
+		if err != nil {
+			return "", fmt.Errorf("route: %w", err)
+		}
+		if len(selected) == 0 {
+			return "", fmt.Errorf("route: no instruction pack selected")
+		}
+		pack = selected[0]
+		routedIn = time.Since(routeStart)
 	}
 	o.sysCtx = sysCtx
-	if elapsed := time.Since(start); elapsed > 5*time.Millisecond {
-		// Log but do not fail; this is a soft SLO.
-		fmt.Fprintf(os.Stderr, "[warn] fingerprint took %v (>5ms)\n", elapsed)
-	}
-
-	// Step 2: Route prompt to best InstructionPack (<2ms).
-	routeStart := time.Now()
-	selected, err := o.router.SelectPacks(prompt, sysCtx)
-	if err != nil {
-		return "", fmt.Errorf("route: %w", err)
-	}
-	pack := selected[0]
-	if elapsed := time.Since(routeStart); elapsed > 2*time.Millisecond {
-		fmt.Fprintf(os.Stderr, "[warn] routing took %v (>2ms)\n", elapsed)
-	}
+	o.observe(Event{
+		Kind:  EventVerbose,
+		Pack:  pack.ID,
+		Model: o.model(),
+		Detail: fmt.Sprintf("pack=%s (routed in %s) model=%s",
+			pack.ID, routedIn.Round(time.Millisecond), o.model()),
+	})
+	o.observe(Event{Kind: EventPhase, Phase: "Planning", Detail: pack.ID})
 
 	// Initialize run summary collector for time-machine TUI.
 	o.runCollector = audit.NewRunSummaryCollector(o.runID, prompt, pack.ID, o.cwd)
@@ -307,12 +349,25 @@ func (o *Orchestrator) Run(ctx context.Context, prompt string, pipeContext strin
 	// Turn 1 already knowing the ground truth.
 	var contextOutput string
 	if pack.ContextCmd != "" && pack.ContextCmd != "true" {
+		ctxStart := time.Now()
 		res, rerr := o.executor.RunReadOnly(ctx, pack.ContextCmd, o.projectRoot, o.cwd, 0)
+		ctxDuration := time.Since(ctxStart)
 		if rerr != nil || res.ExitCode != 0 {
 			contextOutput = fmt.Sprintf("[context_cmd produced no output: %v] %s", rerr, res.Stderr)
 		} else {
 			contextOutput = strings.TrimSpace(res.Stdout)
 		}
+		o.observe(Event{
+			Kind:         EventVerbose,
+			ToolName:     "context_cmd",
+			Commands:     []string{pack.ContextCmd},
+			CommandCount: 1,
+			Duration:     ctxDuration,
+			ExitCode:     res.ExitCode,
+			Err:          errorString(rerr),
+			Detail: fmt.Sprintf("context_cmd=%s (exit %d, %s)",
+				pack.ContextCmd, res.ExitCode, ctxDuration.Round(time.Millisecond)),
+		})
 		// Record context_cmd as a command execution
 		o.runCollector.RecordCommand(audit.CommandRecord{
 			Command:   pack.ContextCmd,
@@ -329,7 +384,61 @@ func (o *Orchestrator) Run(ctx context.Context, prompt string, pipeContext strin
 	systemPrompt := buildSystemPrompt(sysCtx, pack, contextOutput, pipeContext, commandOnly)
 
 	// Step 5: Streaming tool-calling loop with cancellation support.
-	return o.runLoop(ctx, systemPrompt, prompt, pack)
+	result, err = o.runLoop(ctx, systemPrompt, prompt, pack)
+	return result, err
+}
+
+func (o *Orchestrator) beginRun() {
+	o.stats = Stats{}
+	o.runStarted = time.Now()
+	o.runFinishedDuration = 0
+	o.observe(Event{Kind: EventRunStart, Model: o.model()})
+}
+
+func (o *Orchestrator) finishRun(result string, err error) {
+	duration := time.Since(o.runStarted)
+	o.runFinishedDuration = duration
+	o.stats.Duration = duration
+	if o.runCollector != nil {
+		o.runCollector.SetDuration(duration)
+		_ = o.runCollector.Save()
+	}
+	o.observe(Event{
+		Kind:     EventRunDone,
+		Phase:    PhaseDone,
+		Status:   runOutcomeStatus(result, err),
+		Duration: duration,
+		Err:      errorString(err),
+		Stats:    o.Stats(),
+	})
+}
+
+func runOutcomeStatus(result string, err error) string {
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "cancelled") || strings.Contains(strings.ToLower(err.Error()), "canceled") {
+			return "cancelled"
+		}
+		return "failed"
+	}
+	switch {
+	case strings.HasPrefix(result, "TASK_COMPLETE:"):
+		return "completed"
+	case strings.HasPrefix(result, "TASK_COMPLETE_UNVERIFIED:"):
+		return "unverified"
+	case strings.HasPrefix(result, "TASK_BLOCKED:"), strings.HasPrefix(result, "INSPECT_BLOCKED:"):
+		return "blocked"
+	case strings.Contains(result, "HARNESS_VERIFICATION_FAILED"), strings.Contains(result, "HARNESS_VERIFICATION_UNAVAILABLE"):
+		return "failed"
+	default:
+		return "completed"
+	}
+}
+
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // runLoop executes the multi-turn streaming tool-calling loop.
@@ -359,16 +468,12 @@ func (o *Orchestrator) runLoop(ctx context.Context, systemPrompt, userPrompt str
 		if err := ctx.Err(); err != nil {
 			return "", fmt.Errorf("cancelled: %w", err)
 		}
-		if !o.commandOnly && term.IsTerminal(os.Stderr.Fd()) {
-			fmt.Fprintf(os.Stderr, "\n[model request %d/%d] waiting for provider response\n", turn+1, o.maxTurns)
-		}
 		requestStart := time.Now()
-
 		promptTokens := estimatePromptTokens(messages, toolDefs)
 		if promptTokens > o.budgetTracker.RemainingTokens() {
-			return "", fmt.Errorf("token budget would be exceeded before provider request")
+			return "", fmt.Errorf("token budget would be exceeded before provider request: %s",
+				o.budgetUsageSummary(promptTokens, 0))
 		}
-		o.budgetTracker.RecordPromptTokens(promptTokens)
 		req := openai.ChatCompletionRequest{
 			Model:               o.model(),
 			Messages:            messages,
@@ -378,21 +483,57 @@ func (o *Orchestrator) runLoop(ctx context.Context, systemPrompt, userPrompt str
 			MaxCompletionTokens: o.maxTokens(),
 			Stream:              true,
 		}
-		// Convert tool params to string for token estimation
-		_ = toolDefs
+		if o.config != nil {
+			req.ReasoningEffort = o.config.ReasoningEffort
+			req.Verbosity = o.config.Verbosity
+			if o.config.StreamUsage {
+				req.StreamOptions = &openai.StreamOptions{IncludeUsage: true}
+			}
+		}
+		o.stats.ModelRequests++
+		if o.runCollector != nil {
+			o.runCollector.RecordModelRequest()
+		}
+		o.observe(Event{
+			Kind:     EventModelRequest,
+			Phase:    PhaseThinking,
+			Turn:     turn + 1,
+			MaxTurns: o.maxTurns,
+			Model:    o.model(),
+		})
 
 		stream, err := o.client.ChatCompletionStream(ctx, req)
 		if err != nil {
 			return "", fmt.Errorf("create stream: %w", err)
 		}
 
-		assistantText, order, pending, finishReason, err := collectStreamedCompletion(ctx, stream)
+		var firstTokenLatency time.Duration
+		firstTokenSeen := false
+		completion, err := collectStreamedCompletionDetailed(ctx, stream, func() {
+			firstTokenLatency = time.Since(requestStart)
+			if !firstTokenSeen {
+				firstTokenSeen = true
+				if o.stats.FirstTokenLatency == 0 {
+					o.stats.FirstTokenLatency = firstTokenLatency
+				}
+				if o.runCollector != nil {
+					o.runCollector.RecordFirstToken(firstTokenLatency)
+				}
+				o.observe(Event{
+					Kind:       EventFirstToken,
+					Phase:      PhaseResponding,
+					Turn:       turn + 1,
+					MaxTurns:   o.maxTurns,
+					Duration:   firstTokenLatency,
+					FirstToken: firstTokenLatency,
+				})
+			}
+		})
 		if err != nil {
 			return "", err
 		}
-		if !o.commandOnly && term.IsTerminal(os.Stderr.Fd()) {
-			fmt.Fprintf(os.Stderr, "[model request %d/%d] response received in %s\n", turn+1, o.maxTurns, time.Since(requestStart).Round(time.Millisecond))
-		}
+		assistantText, order, pending, finishReason := completion.assistantText, completion.order, completion.pending, completion.finishReason
+		totalLatency := time.Since(requestStart)
 		if len(order) > 0 && finishReason != openai.FinishReasonToolCalls {
 			return "", fmt.Errorf("incomplete streamed tool call response: finish reason %q", finishReason)
 		}
@@ -409,14 +550,54 @@ func (o *Orchestrator) runLoop(ctx context.Context, systemPrompt, userPrompt str
 			}
 		}
 		completionTokens := estimateCompletionTokens(completionText.String())
-		o.budgetTracker.RecordCompletionTokens(completionTokens)
-		if o.budgetTracker.IsBudgetExceeded() {
-			return "", fmt.Errorf("token budget exceeded before tool execution")
+		tokensEstimated := true
+		cachedTokens, reasoningTokens := 0, 0
+		if completion.usage != nil {
+			if completion.usage.PromptTokens > 0 {
+				promptTokens = completion.usage.PromptTokens
+			}
+			if completion.usage.CompletionTokens > 0 || completion.usage.TotalTokens > 0 {
+				completionTokens = completion.usage.CompletionTokens
+			}
+			if completion.usage.PromptTokensDetails != nil {
+				cachedTokens = completion.usage.PromptTokensDetails.CachedTokens
+			}
+			if completion.usage.CompletionTokensDetails != nil {
+				reasoningTokens = completion.usage.CompletionTokensDetails.ReasoningTokens
+			}
+			tokensEstimated = false
 		}
-
-		// Record tokens for time-machine TUI
+		o.budgetTracker.RecordPromptTokens(promptTokens)
+		o.budgetTracker.RecordCompletionTokens(completionTokens)
+		o.stats.PromptTokens += promptTokens
+		o.stats.CompletionTokens += completionTokens
+		o.stats.CachedTokens += cachedTokens
+		o.stats.ReasoningTokens += reasoningTokens
+		if tokensEstimated {
+			o.stats.TokensEstimated = true
+		}
 		if o.runCollector != nil {
 			o.runCollector.RecordTokens(promptTokens, completionTokens)
+			o.runCollector.RecordTokenDetails(cachedTokens, reasoningTokens)
+		}
+		o.observe(Event{
+			Kind:             EventModelDone,
+			Phase:            PhaseThinking,
+			Turn:             turn + 1,
+			MaxTurns:         o.maxTurns,
+			Model:            o.model(),
+			Duration:         totalLatency,
+			FirstToken:       firstTokenLatency,
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			TotalTokens:      promptTokens + completionTokens,
+			CachedTokens:     cachedTokens,
+			ReasoningTokens:  reasoningTokens,
+			TokensEstimated:  tokensEstimated,
+		})
+		if o.budgetTracker.IsBudgetExceeded() {
+			return "", fmt.Errorf("token budget exceeded (%s)",
+				o.budgetUsageSummary(0, 0))
 		}
 
 		if err := validateStreamedToolCalls(order, pending, o.tools); err != nil {
@@ -494,22 +675,36 @@ func (o *Orchestrator) runLoop(ctx context.Context, systemPrompt, userPrompt str
 				argsJSON = json.RawMessage("{}")
 			}
 
-			if !o.commandOnly {
-				desc := p.name
-				switch p.name {
-				case "inspect_system":
-					desc = "Inspecting system"
-				case "write_scoped_file":
-					desc = "Writing scoped file"
-				case "mutate_system":
-					desc = "Mutating system"
-				case "complete_task":
-					desc = "Verifying task"
-				}
-				fmt.Printf("  ▶ %s...\n", desc)
-			}
-
+			detail, commands := describeToolInvocation(p.name, argsJSON)
+			o.stats.ToolCalls++
+			toolStart := time.Now()
+			o.observe(Event{
+				Kind:         EventToolStart,
+				Phase:        toolPhase(p.name),
+				ToolName:     p.name,
+				Detail:       detail,
+				Commands:     commands,
+				CommandCount: len(commands),
+				Turn:         turn + 1,
+			})
 			result, err := tool.Func(ctx, argsJSON, deps)
+			toolDuration := time.Since(toolStart)
+			exitCode, resultStatus := summarizeToolResult(result, err)
+			o.observe(Event{
+				Kind:         EventToolDone,
+				Phase:        toolPhase(p.name),
+				ToolName:     p.name,
+				Detail:       detail,
+				Commands:     commands,
+				CommandCount: len(commands),
+				Duration:     toolDuration,
+				ExitCode:     exitCode,
+				Status:       resultStatus,
+				Err:          errorString(err),
+				OutputLines:  countOutputLines(result),
+				OutputBytes:  len(result),
+				Turn:         turn + 1,
+			})
 			if err == nil && (strings.HasPrefix(result, "INSPECT_BLOCKED:") || strings.HasPrefix(result, "TASK_BLOCKED:")) {
 				if o.runCollector != nil {
 					o.runCollector.SetStatus(audit.RunStatusBlocked)
@@ -626,20 +821,55 @@ const (
 	maxStreamedCompletion    = 8 << 20
 )
 
-// collectStreamedCompletion bounds retained completion data and closes the
-// stream immediately on malformed or oversized deltas. Tool execution happens
-// only after this function returns successfully.
+// streamedCompletion is the bounded result of one streamed provider response.
+type streamedCompletion struct {
+	assistantText  string
+	order          []int
+	pending        map[int]*streamingToolCall
+	finishReason   openai.FinishReason
+	usage          *openai.Usage
+	reasoningChars int
+}
+
+// collectStreamedCompletion preserves the original bounded-stream API for
+// tests and library callers. New callers should use the detailed variant so
+// they can observe first-token latency and provider-reported usage.
 func collectStreamedCompletion(ctx context.Context, stream ChatStream) (string, []int, map[int]*streamingToolCall, openai.FinishReason, error) {
+	completion, err := collectStreamedCompletionDetailed(ctx, stream, nil)
+	if err != nil {
+		return "", nil, nil, "", err
+	}
+	return completion.assistantText, completion.order, completion.pending, completion.finishReason, nil
+}
+
+// collectStreamedCompletionDetailed bounds retained completion data and closes
+// the stream immediately on malformed or oversized deltas. Tool execution
+// happens only after this function returns successfully. onFirstToken fires
+// once for the first non-empty content or reasoning delta; reasoning text is
+// counted, never retained or printed.
+func collectStreamedCompletionDetailed(ctx context.Context, stream ChatStream, onFirstToken func()) (streamedCompletion, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if stream == nil {
-		return "", nil, nil, "", fmt.Errorf("provider returned an empty stream")
+		return streamedCompletion{}, fmt.Errorf("provider returned an empty stream")
 	}
 	var assistant strings.Builder
 	pending := make(map[int]*streamingToolCall)
 	var order []int
 	var finishReason openai.FinishReason
+	var usage *openai.Usage
+	var reasoningChars int
+	firstTokenSeen := false
+	notifyFirstToken := func() {
+		if firstTokenSeen {
+			return
+		}
+		firstTokenSeen = true
+		if onFirstToken != nil {
+			onFirstToken()
+		}
+	}
 	var aggregateBytes int
 	reserve := func(n int) bool {
 		if n < 0 || n > maxStreamedCompletion-aggregateBytes {
@@ -648,9 +878,9 @@ func collectStreamedCompletion(ctx context.Context, stream ChatStream) (string, 
 		aggregateBytes += n
 		return true
 	}
-	fail := func(err error) (string, []int, map[int]*streamingToolCall, openai.FinishReason, error) {
+	fail := func(err error) (streamedCompletion, error) {
 		_ = stream.Close()
-		return "", nil, nil, "", err
+		return streamedCompletion{}, err
 	}
 
 	for {
@@ -664,12 +894,22 @@ func collectStreamedCompletion(ctx context.Context, stream ChatStream) (string, 
 		if err != nil {
 			return fail(fmt.Errorf("stream recv: %w", err))
 		}
+		if sr.Usage != nil {
+			u := *sr.Usage
+			usage = &u
+		}
 		if len(sr.Choices) == 0 {
 			continue
 		}
 		delta := sr.Choices[0].Delta
 		if sr.Choices[0].FinishReason != "" {
 			finishReason = sr.Choices[0].FinishReason
+		}
+		if delta.ReasoningContent != "" {
+			reasoningChars += len(delta.ReasoningContent)
+		}
+		if delta.Content != "" || delta.ReasoningContent != "" || len(delta.ToolCalls) > 0 {
+			notifyFirstToken()
 		}
 		if len(delta.Content) > maxStreamedAssistantText-assistant.Len() {
 			return fail(fmt.Errorf("provider response exceeded 64 KiB text limit"))
@@ -709,7 +949,14 @@ func collectStreamedCompletion(ctx context.Context, stream ChatStream) (string, 
 		}
 	}
 	_ = stream.Close()
-	return assistant.String(), order, pending, finishReason, nil
+	return streamedCompletion{
+		assistantText:  assistant.String(),
+		order:          order,
+		pending:        pending,
+		finishReason:   finishReason,
+		usage:          usage,
+		reasoningChars: reasoningChars,
+	}, nil
 }
 
 func validateStreamedToolCalls(order []int, pending map[int]*streamingToolCall, tools map[string]Tool) error {
@@ -800,20 +1047,36 @@ func decodeToolArgs(name, raw string) error {
 		if args.Scope == "" {
 			args.Scope = "project"
 		}
+		hasCommand := args.Command != "" || args.Cmd != ""
+		if args.Command != "" && args.Cmd != "" {
+			return fmt.Errorf("inspect_system accepts only one of command or cmd")
+		}
+		if len(args.Commands) > 0 {
+			if hasCommand || args.Query != "" {
+				return fmt.Errorf("inspect_system commands cannot be combined with command, cmd, or query")
+			}
+			if len(args.Commands) > maxInspectCommands {
+				return fmt.Errorf("inspect_system allows at most %d commands", maxInspectCommands)
+			}
+			for i, command := range args.Commands {
+				if strings.TrimSpace(command) == "" {
+					return fmt.Errorf("inspect_system command %d is empty", i+1)
+				}
+			}
+		}
 		switch args.Scope {
 		case "project":
-			if args.Command == "" && args.Cmd == "" {
+			if !hasCommand && len(args.Commands) == 0 {
 				return fmt.Errorf("inspect_system project scope requires command")
 			}
 		case "host":
-			hasCommand := args.Command != "" || args.Cmd != ""
-			if args.Query == "ram" && hasCommand {
+			if args.Query == "ram" && (hasCommand || len(args.Commands) > 0) {
 				return fmt.Errorf("inspect_system host RAM query does not accept a command")
 			}
 			if args.Query != "" && args.Query != "ram" {
 				return fmt.Errorf("inspect_system has unsupported host query %q", args.Query)
 			}
-			if args.Query == "" && !hasCommand {
+			if args.Query == "" && !hasCommand && len(args.Commands) == 0 {
 				return fmt.Errorf("inspect_system host scope requires a targeted command or query=ram")
 			}
 		default:
@@ -833,6 +1096,137 @@ func decodeToolArgs(name, raw string) error {
 		}
 	}
 	return nil
+}
+
+func toolPhase(name string) string {
+	switch name {
+	case "inspect_system":
+		return PhaseInspecting
+	case "write_scoped_file":
+		return PhaseWriting
+	case "mutate_system":
+		return PhaseMutating
+	case "complete_task":
+		return PhaseVerifying
+	default:
+		return name
+	}
+}
+
+func describeToolInvocation(name string, raw json.RawMessage) (string, []string) {
+	switch name {
+	case "inspect_system":
+		var in inspectInput
+		_ = json.Unmarshal(raw, &in)
+		if in.Scope == "" {
+			in.Scope = "project"
+		}
+		detail := "scope=" + in.Scope
+		if in.Query != "" {
+			detail += " query=" + in.Query
+		}
+		var commands []string
+		if in.Command != "" {
+			commands = append(commands, in.Command)
+		} else if in.Cmd != "" {
+			commands = append(commands, in.Cmd)
+		} else {
+			commands = append(commands, in.Commands...)
+		}
+		return detail, commands
+	case "mutate_system":
+		var in mutateInput
+		_ = json.Unmarshal(raw, &in)
+		command := in.Command
+		if command == "" {
+			command = in.Cmd
+		}
+		return in.CWD, []string{command}
+	case "write_scoped_file":
+		var in writeInput
+		_ = json.Unmarshal(raw, &in)
+		return in.Path, nil
+	case "complete_task":
+		var in completeInput
+		_ = json.Unmarshal(raw, &in)
+		return "outcome=" + in.Outcome, nil
+	default:
+		return "", nil
+	}
+}
+
+func summarizeToolResult(result string, err error) (int, string) {
+	if err != nil {
+		return 1, "error"
+	}
+	switch {
+	case strings.HasPrefix(result, "INSPECT_BLOCKED:"), strings.HasPrefix(result, "TASK_BLOCKED:"):
+		return 1, "blocked"
+	case strings.HasPrefix(result, "TOOL_ERROR:"):
+		return 1, "error"
+	case strings.Contains(result, "HARNESS_VERIFICATION_FAILED"),
+		strings.Contains(result, "HARNESS_VERIFICATION_UNAVAILABLE"):
+		return 1, "failed"
+	}
+	for _, prefix := range []string{"exit_code=", "scope=host exit_code="} {
+		if !strings.HasPrefix(result, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(result, prefix)
+		if i := strings.IndexAny(rest, " \r\n"); i >= 0 {
+			rest = rest[:i]
+		}
+		if code, perr := strconv.Atoi(rest); perr == nil {
+			if code == 0 {
+				return 0, "ok"
+			}
+			return code, "failed"
+		}
+	}
+	return 0, "ok"
+}
+
+func countOutputLines(result string) int {
+	if result == "" {
+		return 0
+	}
+	return strings.Count(strings.TrimSuffix(result, "\n"), "\n") + 1
+}
+
+func (o *Orchestrator) budgetUsageSummary(extraPrompt, extraCompletion int) string {
+	prompt, completion := o.budgetTracker.Usage()
+	prompt += extraPrompt
+	completion += extraCompletion
+	total := prompt + completion
+	return fmt.Sprintf("prompt %s + completion %s = %s / %s",
+		commaInt(prompt), commaInt(completion), commaInt(total), commaInt(o.budgetTracker.MaxTokens()))
+}
+
+func commaInt(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	sign := ""
+	if n < 0 {
+		sign = "-"
+		n = -n
+	}
+	s := strconv.Itoa(n)
+	var b strings.Builder
+	first := len(s) % 3
+	if first > 0 {
+		b.WriteString(s[:first])
+		if len(s) > first {
+			b.WriteByte(',')
+		}
+	}
+	for i := first; i < len(s); i += 3 {
+		if i > first {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return sign + b.String()
 }
 
 func toolResultMessage(id, content string, err error) openai.ChatCompletionMessage {
@@ -927,7 +1321,7 @@ func buildSystemPrompt(sysCtx fingerprint.SystemContext, pack packs.Pack, contex
 	b.WriteString("- Use mutate_system only for out-of-scope writes or host mutations, and only after user approval.\n")
 	b.WriteString("- When your inspection or task is complete, call complete_task with outcome=completed, findings, and answer in summary. Use outcome=blocked when an unrecoverable blocker prevents completion.\n")
 	b.WriteString("- If complete_task returns HARNESS_VERIFICATION_FAILED, fix the issue and call complete_task again.\n")
-	b.WriteString("- Batch related, bounded read-only checks into one inspect_system call when practical; avoid repeating an inspection when its result already answers the question. After gathering enough evidence, call complete_task.\n")
+	b.WriteString("- Batch up to four independent, bounded read-only commands in inspect_system.commands when practical; each command runs separately inside the same read-only sandbox. Do not batch commands that depend on earlier output. Avoid repeating inspections when their results already answer the question. After gathering enough evidence, call complete_task.\n")
 	return b.String()
 }
 

@@ -69,30 +69,36 @@ type LocalOllamaModel struct {
 // OpenAI-compatible API (via go-openai), Ollama local models, or Anthropic/Gemini
 // endpoints that expose an OpenAI-compatible chat completions endpoint.
 type Config struct {
-	APIKey      string             `yaml:"api_key,omitempty" json:"api_key,omitempty"`
-	BaseURL     string             `yaml:"base_url" json:"base_url"`
-	Model       string             `yaml:"model" json:"model"`
-	Temperature float32            `yaml:"temperature" json:"temperature"`
-	MaxTokens   int                `yaml:"max_tokens" json:"max_tokens"`
-	TimeoutSec  int                `yaml:"timeout_sec" json:"timeout_sec"`
-	MaxTurns    int                `yaml:"max_turns" json:"max_turns"`
-	LocalModels []LocalOllamaModel `yaml:"local_models,omitempty" json:"local_models,omitempty"`
-	GCMaxRuns   int                `yaml:"gc_max_runs,omitempty" json:"gc_max_runs,omitempty"`
-	GCMaxMB     int                `yaml:"gc_max_mb,omitempty" json:"gc_max_mb,omitempty"`
+	APIKey          string             `yaml:"api_key,omitempty" json:"api_key,omitempty"`
+	BaseURL         string             `yaml:"base_url" json:"base_url"`
+	Model           string             `yaml:"model" json:"model"`
+	Temperature     float32            `yaml:"temperature" json:"temperature"`
+	MaxTokens       int                `yaml:"max_tokens" json:"max_tokens"`
+	TimeoutSec      int                `yaml:"timeout_sec" json:"timeout_sec"`
+	MaxTurns        int                `yaml:"max_turns" json:"max_turns"`
+	StreamUsage     bool               `yaml:"stream_usage,omitempty" json:"stream_usage,omitempty"`
+	ReasoningEffort string             `yaml:"reasoning_effort,omitempty" json:"reasoning_effort,omitempty"`
+	Verbosity       string             `yaml:"verbosity,omitempty" json:"verbosity,omitempty"`
+	LocalModels     []LocalOllamaModel `yaml:"local_models,omitempty" json:"local_models,omitempty"`
+	GCMaxRuns       int                `yaml:"gc_max_runs,omitempty" json:"gc_max_runs,omitempty"`
+	GCMaxMB         int                `yaml:"gc_max_mb,omitempty" json:"gc_max_mb,omitempty"`
 }
 
 // configFile is the on-disk representation of Config with optional fields.
 type configFile struct {
-	APIKey      string             `yaml:"api_key,omitempty"`
-	BaseURL     string             `yaml:"base_url"`
-	Model       string             `yaml:"model"`
-	Temperature *float32           `yaml:"temperature"`
-	MaxTokens   *int               `yaml:"max_tokens"`
-	TimeoutSec  *int               `yaml:"timeout_sec"`
-	MaxTurns    *int               `yaml:"max_turns"`
-	LocalModels []LocalOllamaModel `yaml:"local_models,omitempty"`
-	GCMaxRuns   *int               `yaml:"gc_max_runs,omitempty"`
-	GCMaxMB     *int               `yaml:"gc_max_mb,omitempty"`
+	APIKey          string             `yaml:"api_key,omitempty"`
+	BaseURL         string             `yaml:"base_url"`
+	Model           string             `yaml:"model"`
+	Temperature     *float32           `yaml:"temperature"`
+	MaxTokens       *int               `yaml:"max_tokens"`
+	TimeoutSec      *int               `yaml:"timeout_sec"`
+	MaxTurns        *int               `yaml:"max_turns"`
+	StreamUsage     bool               `yaml:"stream_usage,omitempty"`
+	ReasoningEffort string             `yaml:"reasoning_effort,omitempty"`
+	Verbosity       string             `yaml:"verbosity,omitempty"`
+	LocalModels     []LocalOllamaModel `yaml:"local_models,omitempty"`
+	GCMaxRuns       *int               `yaml:"gc_max_runs,omitempty"`
+	GCMaxMB         *int               `yaml:"gc_max_mb,omitempty"`
 }
 
 // EnforceStrictFilePermissions checks if a configuration or credentials file has group or
@@ -254,13 +260,16 @@ func SaveConfigFile(configDir string, cfg *Config) error {
 	}
 
 	cf := configFile{
-		BaseURL:     cfg.BaseURL,
-		Model:       cfg.Model,
-		Temperature: &cfg.Temperature,
-		MaxTokens:   &cfg.MaxTokens,
-		TimeoutSec:  &cfg.TimeoutSec,
-		MaxTurns:    &maxTurns,
-		LocalModels: cfg.LocalModels,
+		BaseURL:         cfg.BaseURL,
+		Model:           cfg.Model,
+		Temperature:     &cfg.Temperature,
+		MaxTokens:       &cfg.MaxTokens,
+		TimeoutSec:      &cfg.TimeoutSec,
+		MaxTurns:        &maxTurns,
+		StreamUsage:     cfg.StreamUsage,
+		ReasoningEffort: cfg.ReasoningEffort,
+		Verbosity:       cfg.Verbosity,
+		LocalModels:     cfg.LocalModels,
 	}
 	if cfg.GCMaxRuns > 0 {
 		cf.GCMaxRuns = &cfg.GCMaxRuns
@@ -342,6 +351,15 @@ func LoadConfigDir(dir string) (*Config, error) {
 						return nil, fmt.Errorf("max_turns must be between 1 and 24, got %d", *cf.MaxTurns)
 					}
 					cfg.MaxTurns = *cf.MaxTurns
+				}
+				cfg.StreamUsage = cf.StreamUsage
+				cfg.ReasoningEffort = strings.TrimSpace(cf.ReasoningEffort)
+				cfg.Verbosity = strings.TrimSpace(cf.Verbosity)
+				if cfg.ReasoningEffort != "" && cfg.ReasoningEffort != "low" && cfg.ReasoningEffort != "medium" && cfg.ReasoningEffort != "high" {
+					return nil, fmt.Errorf("reasoning_effort must be low, medium, or high")
+				}
+				if cfg.Verbosity != "" && cfg.Verbosity != "low" && cfg.Verbosity != "medium" && cfg.Verbosity != "high" {
+					return nil, fmt.Errorf("verbosity must be low, medium, or high")
 				}
 				if cf.GCMaxRuns != nil {
 					cfg.GCMaxRuns = *cf.GCMaxRuns
