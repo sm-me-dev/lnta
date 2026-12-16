@@ -566,7 +566,21 @@ Use "lnta sessions" to browse past runs in the Time Machine TUI.
 Use "lnta init <zsh|bash|fish>" to generate shell integration.
 Use "lnta fix" to automatically fix the last failed command.
 Use "lnta models" to list configured remote models and auto-discovered local Ollama models.
-Use "lnta --local <prompt>" to force 100% offline execution via the best detected local Ollama model.`,
+Use "lnta --local <prompt>" to force 100% offline execution via the best detected local Ollama model.
+
+Exit codes:
+  0  Completed and verified
+  1  General or execution error
+  2  Verification failed
+  3  User cancelled or approval denied
+  4  Sandbox or environment error
+  5  Blocked before completion
+  6  Completed without verification
+
+First run: use "lnta setup" to configure a provider, or "lnta --local <prompt>"
+with a running Ollama instance. Run "lnta doctor" to diagnose setup issues.
+Long tasks may use up to 12 model rounds by default; set max_turns in config.yaml
+to a value from 1 to 24 when the task needs more tool-and-response cycles.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if len(args) == 0 {
 			// `lnta --local "<prompt>"`: cobra binds the prompt to the flag value.
@@ -668,12 +682,6 @@ func runPrompt(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Compact status line at the start of execution.
-	if !commandOnly && !jsonOutput {
-		fmt.Println(ui.StatusLine(pack.ID, "Planning", "", false))
-		fmt.Println()
-	}
-
 	// Build the orchestrator backed by a real LLM client.
 	cfg, err := agent.LoadConfigDir(userConfigDir)
 	if err != nil {
@@ -699,6 +707,13 @@ func runPrompt(cmd *cobra.Command, args []string) error {
 	client, err := agent.NewOpenAIClient(cfg)
 	if err != nil {
 		return agent.NewExitError(agent.ExitCodeGeneralError, fmt.Errorf("llm client: %w", err))
+	}
+
+	// Show progress only after local configuration and client setup succeed. This
+	// keeps first-run failures focused on the exact setup action the user needs.
+	if !commandOnly && !jsonOutput {
+		fmt.Println(ui.StatusLine(pack.ID, "Planning", "", false))
+		fmt.Println()
 	}
 
 	runID := nextRunID()
@@ -740,6 +755,7 @@ func runPrompt(cmd *cobra.Command, args []string) error {
 		agent.WithProjectRoot(projectRoot),
 		agent.WithApprove(approveFn),
 		agent.WithConfig(cfg),
+		agent.WithMaxTurns(cfg.MaxTurns),
 		agent.WithDryRun(dryRunMode),
 		agent.WithExecutor(executor),
 	}
@@ -982,7 +998,7 @@ func runChat() error {
 			fmt.Errorf("chat mode does not support --ssh or --local; refusing to run on a different target than requested"))
 	}
 	fmt.Println("LNTA interactive chat. Type your prompt, or 'exit'/'quit' to leave.")
-	fmt.Println("Commands: /undo <run_id> | /packs | /reset | /exit")
+	fmt.Println("Commands: /help | /undo <run_id> | /packs | /reset | /exit")
 	fmt.Println()
 	var promptHistory []string
 	var conversation []agent.ConversationTurn
@@ -1006,6 +1022,16 @@ func runChat() error {
 		if input == "/exit" || input == "exit" || input == "quit" {
 			fmt.Println("goodbye.")
 			return nil
+		}
+		if input == "/help" {
+			fmt.Println("Chat commands:")
+			fmt.Println("  /help          Show this help")
+			fmt.Println("  /undo <run_id> Restore the snapshot from a run")
+			fmt.Println("  /packs         List available instruction packs")
+			fmt.Println("  /reset         Clear conversation context")
+			fmt.Println("  /exit          Leave chat (Ctrl+C also cancels the current prompt)")
+			fmt.Println("Use Up/Down to recall prompts from this session.")
+			continue
 		}
 		if input == "/packs" {
 			router, rerr := packs.NewRouter(lnta.EmbeddedPacks, "packs/*.md", userConfigDir)
@@ -1100,6 +1126,7 @@ func runPromptArgsWithHistory(prompt string, history []agent.ConversationTurn) (
 		agent.WithProjectRoot(projectRoot),
 		agent.WithApprove(approveMutation("local")),
 		agent.WithConfig(cfg),
+		agent.WithMaxTurns(cfg.MaxTurns),
 		agent.WithDryRun(dryRunMode),
 		agent.WithExecutor(executor),
 		agent.WithConversationHistory(history, cfg.MaxTokens),

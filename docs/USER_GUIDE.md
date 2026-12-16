@@ -127,6 +127,7 @@ Verified: ssh-gpg-permissions check passed.
 
 - **Session Continuity**: Conversation context and file snapshots are linked across turns.
 - **Built-in Commands**:
+  - `/help`: Shows chat commands and prompt-history keybindings.
   - `/undo <run_id>`: Rolls back the file changes recorded for that run.
   - `/packs`: Lists the available instruction packs.
   - `/reset`: Clears conversation history without wiping past run snapshots.
@@ -367,9 +368,15 @@ model: "gpt-4o-mini"
 temperature: 0.2
 max_tokens: 4096
 timeout_sec: 120
+max_turns: 12          # Model/tool round trips per task (allowed: 1–24)
 gc_max_runs: 100       # Maximum historical run snapshots to keep
 gc_max_mb: 100         # Maximum snapshot disk storage before background pruning
 ```
+
+`max_turns` defaults to 12 (up from 8) and can be set from 1 to 24. LNTA shows
+the current model request and elapsed response time on an interactive terminal.
+For faster runs, describe one concrete goal and let LNTA group related read-only
+checks; it will avoid repeating an inspection when earlier evidence is enough.
 
 ---
 

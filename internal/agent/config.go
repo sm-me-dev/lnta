@@ -25,6 +25,8 @@ const (
 	defaultTemperature = 0.2
 	// defaultMaxTokens is the maximum tokens per completion.
 	defaultMaxTokens = 4096
+	// defaultMaxTurns bounds model/tool round trips for one task.
+	defaultMaxTurns = 12
 	// defaultTimeoutSec is the default request timeout in seconds.
 	defaultTimeoutSec = 120
 	// configFileName is the user config filename.
@@ -73,6 +75,7 @@ type Config struct {
 	Temperature float32            `yaml:"temperature" json:"temperature"`
 	MaxTokens   int                `yaml:"max_tokens" json:"max_tokens"`
 	TimeoutSec  int                `yaml:"timeout_sec" json:"timeout_sec"`
+	MaxTurns    int                `yaml:"max_turns" json:"max_turns"`
 	LocalModels []LocalOllamaModel `yaml:"local_models,omitempty" json:"local_models,omitempty"`
 	GCMaxRuns   int                `yaml:"gc_max_runs,omitempty" json:"gc_max_runs,omitempty"`
 	GCMaxMB     int                `yaml:"gc_max_mb,omitempty" json:"gc_max_mb,omitempty"`
@@ -86,6 +89,7 @@ type configFile struct {
 	Temperature *float32           `yaml:"temperature"`
 	MaxTokens   *int               `yaml:"max_tokens"`
 	TimeoutSec  *int               `yaml:"timeout_sec"`
+	MaxTurns    *int               `yaml:"max_turns"`
 	LocalModels []LocalOllamaModel `yaml:"local_models,omitempty"`
 	GCMaxRuns   *int               `yaml:"gc_max_runs,omitempty"`
 	GCMaxMB     *int               `yaml:"gc_max_mb,omitempty"`
@@ -244,6 +248,10 @@ func SaveConfigFile(configDir string, cfg *Config) error {
 		return err
 	}
 	configPath := filepath.Join(configDir, configFileName)
+	maxTurns := cfg.MaxTurns
+	if maxTurns == 0 {
+		maxTurns = defaultMaxTurns
+	}
 
 	cf := configFile{
 		BaseURL:     cfg.BaseURL,
@@ -251,6 +259,7 @@ func SaveConfigFile(configDir string, cfg *Config) error {
 		Temperature: &cfg.Temperature,
 		MaxTokens:   &cfg.MaxTokens,
 		TimeoutSec:  &cfg.TimeoutSec,
+		MaxTurns:    &maxTurns,
 		LocalModels: cfg.LocalModels,
 	}
 	if cfg.GCMaxRuns > 0 {
@@ -293,6 +302,7 @@ func LoadConfigDir(dir string) (*Config, error) {
 		Temperature: defaultTemperature,
 		MaxTokens:   defaultMaxTokens,
 		TimeoutSec:  defaultTimeoutSec,
+		MaxTurns:    defaultMaxTurns,
 		GCMaxRuns:   defaultGCMaxRuns,
 		GCMaxMB:     defaultGCMaxMB,
 	}
@@ -326,6 +336,12 @@ func LoadConfigDir(dir string) (*Config, error) {
 				}
 				if cf.TimeoutSec != nil {
 					cfg.TimeoutSec = *cf.TimeoutSec
+				}
+				if cf.MaxTurns != nil {
+					if *cf.MaxTurns < 1 || *cf.MaxTurns > 24 {
+						return nil, fmt.Errorf("max_turns must be between 1 and 24, got %d", *cf.MaxTurns)
+					}
+					cfg.MaxTurns = *cf.MaxTurns
 				}
 				if cf.GCMaxRuns != nil {
 					cfg.GCMaxRuns = *cf.GCMaxRuns

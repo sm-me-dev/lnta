@@ -254,3 +254,53 @@ func TestConfigFilePermissionEnforcementOnLoad(t *testing.T) {
 	}
 }
 
+func TestLoadConfigMaxTurns(t *testing.T) {
+	t.Setenv("LNTA_API_KEY", "test-key")
+	t.Run("default allows twelve rounds", func(t *testing.T) {
+		cfg, err := LoadConfigDir(t.TempDir())
+		if err != nil {
+			t.Fatalf("LoadConfigDir: %v", err)
+		}
+		if cfg.MaxTurns != 12 {
+			t.Fatalf("MaxTurns = %d, want 12", cfg.MaxTurns)
+		}
+	})
+
+	t.Run("configured rounds are retained", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, configFileName), []byte("max_turns: 20\n"), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		cfg, err := LoadConfigDir(dir)
+		if err != nil {
+			t.Fatalf("LoadConfigDir: %v", err)
+		}
+		if cfg.MaxTurns != 20 {
+			t.Fatalf("MaxTurns = %d, want 20", cfg.MaxTurns)
+		}
+	})
+
+	t.Run("out of range is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, configFileName), []byte("max_turns: 25\n"), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		if _, err := LoadConfigDir(dir); err == nil {
+			t.Fatal("LoadConfigDir accepted max_turns above 24")
+		}
+	})
+
+	t.Run("setup saves default rounds", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := SaveConfigFile(dir, &Config{BaseURL: "https://example.test/v1", Model: "test-model"}); err != nil {
+			t.Fatalf("SaveConfigFile: %v", err)
+		}
+		cfg, err := LoadConfigDir(dir)
+		if err != nil {
+			t.Fatalf("LoadConfigDir: %v", err)
+		}
+		if cfg.MaxTurns != 12 {
+			t.Fatalf("MaxTurns = %d, want 12", cfg.MaxTurns)
+		}
+	})
+}

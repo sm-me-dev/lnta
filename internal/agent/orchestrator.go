@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/charmbracelet/x/term"
 	"github.com/sashabaranov/go-openai"
 	"github.com/sm-me-dev/lnta/internal/audit"
 	"github.com/sm-me-dev/lnta/internal/fingerprint"
@@ -116,7 +117,11 @@ func WithApprove(fn ApproveFunc) Option {
 
 // WithMaxTurns sets the maximum number of tool-calling turns.
 func WithMaxTurns(n int) Option {
-	return func(o *Orchestrator) { o.maxTurns = n }
+	return func(o *Orchestrator) {
+		if n > 0 && n <= 24 {
+			o.maxTurns = n
+		}
+	}
 }
 
 // WithConfig sets the LLM config (model, temperature, ...).
@@ -238,7 +243,7 @@ func New(client LLMClient, router *packs.Router, opts ...Option) *Orchestrator {
 		client:        client,
 		router:        router,
 		tools:         toolByName(CoreTools()),
-		maxTurns:      8,
+		maxTurns:      defaultMaxTurns,
 		runID:         "run-" + time.Now().UTC().Format("20060102T150405"),
 		cwd:           ".",
 		approve:       DefaultApprove,
@@ -354,6 +359,10 @@ func (o *Orchestrator) runLoop(ctx context.Context, systemPrompt, userPrompt str
 		if err := ctx.Err(); err != nil {
 			return "", fmt.Errorf("cancelled: %w", err)
 		}
+		if !o.commandOnly && term.IsTerminal(os.Stderr.Fd()) {
+			fmt.Fprintf(os.Stderr, "\n[model request %d/%d] waiting for provider response\n", turn+1, o.maxTurns)
+		}
+		requestStart := time.Now()
 
 		promptTokens := estimatePromptTokens(messages, toolDefs)
 		if promptTokens > o.budgetTracker.RemainingTokens() {
@@ -380,6 +389,9 @@ func (o *Orchestrator) runLoop(ctx context.Context, systemPrompt, userPrompt str
 		assistantText, order, pending, finishReason, err := collectStreamedCompletion(ctx, stream)
 		if err != nil {
 			return "", err
+		}
+		if !o.commandOnly && term.IsTerminal(os.Stderr.Fd()) {
+			fmt.Fprintf(os.Stderr, "[model request %d/%d] response received in %s\n", turn+1, o.maxTurns, time.Since(requestStart).Round(time.Millisecond))
 		}
 		if len(order) > 0 && finishReason != openai.FinishReasonToolCalls {
 			return "", fmt.Errorf("incomplete streamed tool call response: finish reason %q", finishReason)
@@ -573,7 +585,7 @@ func (o *Orchestrator) runLoop(ctx context.Context, systemPrompt, userPrompt str
 		_ = o.runCollector.Save()
 	}
 
-	return "", fmt.Errorf("max_turns (%d) reached without successful task completion", o.maxTurns)
+	return "", fmt.Errorf("max_turns (%d) reached without verified completion; narrow the task or raise max_turns (1–24) in ~/.config/lnta/config.yaml", o.maxTurns)
 }
 
 func mutateInvocationKey(raw []byte, defaultCWD string) (string, error) {
@@ -915,6 +927,7 @@ func buildSystemPrompt(sysCtx fingerprint.SystemContext, pack packs.Pack, contex
 	b.WriteString("- Use mutate_system only for out-of-scope writes or host mutations, and only after user approval.\n")
 	b.WriteString("- When your inspection or task is complete, call complete_task with outcome=completed, findings, and answer in summary. Use outcome=blocked when an unrecoverable blocker prevents completion.\n")
 	b.WriteString("- If complete_task returns HARNESS_VERIFICATION_FAILED, fix the issue and call complete_task again.\n")
+	b.WriteString("- Batch related, bounded read-only checks into one inspect_system call when practical; avoid repeating an inspection when its result already answers the question. After gathering enough evidence, call complete_task.\n")
 	return b.String()
 }
 

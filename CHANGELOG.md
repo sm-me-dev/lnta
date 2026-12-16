@@ -1,5 +1,15 @@
 # Release Notes
 
+## v0.1.9 — 2026-12-16
+
+### Terminal UX
+- Avoid showing the planning status before first-run configuration and client setup succeed.
+- Document process exit codes and first-run setup guidance in `lnta --help`.
+- Add `/help` to chat with the available commands and history keybindings.
+- Raise the default model/tool round limit from 8 to 12, make `max_turns` configurable from 1 to 24, and show request timing in interactive terminals.
+- Guide the agent to batch related read-only checks to reduce avoidable API round trips.
+- Add a ranked terminal UX audit with observed behavior, resolutions, and environment limitations in `docs/UX_AUDIT_0.1.9.md`.
+
 ## v0.1.8 — 2026-12-16
 
 ### Security
