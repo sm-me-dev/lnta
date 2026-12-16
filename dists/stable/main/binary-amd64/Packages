@@ -1,16 +1,16 @@
 Package: lnta
-Version: 0.1.8
+Version: 0.1.9
 Architecture: amd64
 License: MIT
 Maintainer: LNTA Maintainers <maintainers@lnta.dev>
-Installed-Size: 13232
+Installed-Size: 13240
 Recommends: bubblewrap, desktop-file-validate
 Priority: optional
 Section: 
-Filename: pool/main/l/lnta/lnta_0.1.8_amd64.deb
-Size: 5329782
-SHA256: 0c379b1551f1d4813b6104a4acf2c77dfafe3a56ab1b511daf8c7269217966eb
-SHA1: cd7f8ddeafd654aa5c18efcbf6195a0a3e2f74a8
-MD5sum: b2ac56838d730f7d958fa066e80f3830
+Filename: pool/main/l/lnta/lnta_0.1.9_amd64.deb
+Size: 5331646
+SHA256: fd8748a66832b65a7664e63ea187c0147d4e63953f9872cc9d8eb24d2a0ab406
+SHA1: c40348b03679eca93e325fed69ab0769576e00c6
+MD5sum: c1c7cf0aede0de5fd1ef97b5be85ac28
 Description: Linux Natural-Language Terminal Assistant
 
