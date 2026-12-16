@@ -127,9 +127,11 @@ Verified: ssh-gpg-permissions check passed.
 
 - **Session Continuity**: Conversation context and file snapshots are linked across turns.
 - **Built-in Commands**:
-  - `undo`: Immediately rolls back file changes made during the current chat session.
-  - `clear`: Clears conversation history without wiping past run snapshots.
-  - `exit` or `quit`: Gracefully terminates the chat session.
+  - `/undo <run_id>`: Rolls back the file changes recorded for that run.
+  - `/packs`: Lists the available instruction packs.
+  - `/reset`: Clears conversation history without wiping past run snapshots.
+  - `/exit`, `exit` or `quit`: Gracefully terminates the chat session.
+- **Flags**: Chat honours `--explain`, `--dry-run` and `--config`. It refuses `--ssh` and `--local` rather than silently running on a different target; use the one-shot forms for those.
 
 ---
 
@@ -279,7 +281,8 @@ lnta --ssh root@db-backup.internal:2222 "audit postgresql backup cron and disk s
 #### Remote Execution Flow:
 1. **Preflight Fingerprinting**: Connects via system `ssh`, queries `/etc/os-release`, user ID, and binary availability.
 2. **Remote Snapshots**: Remote files modified are backed up to `~/.local/share/lnta/snapshots/<run_id>/` on the remote host.
-3. **Local Approval**: All mutation approvals are prompted on your local terminal with clear remote host attribution (`[prod-web-01]`).
+3. **Remote Masking**: Remote commands run in `bwrap` with the same credential masks as local runs, applied to the paths that exist on the target. A remote host without `bwrap` is refused.
+4. **Local Approval**: All mutation approvals are prompted on your local terminal with clear remote host attribution (`[prod-web-01]`).
 
 ---
 
