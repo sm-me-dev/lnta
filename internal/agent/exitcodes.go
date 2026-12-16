@@ -101,6 +101,11 @@ func DetermineExitCode(err error, result string, summary *audit.RunSummary) int 
 		return ExitCodeGeneralError
 	}
 
+	// The harness-certified result prefix wins over any phrase inside the
+	// model-authored summary (which could otherwise forge another exit code).
+	if strings.HasPrefix(result, "TASK_COMPLETE:") {
+		return ExitCodeSuccess
+	}
 	if strings.Contains(result, "MUTATE_BLOCKED: user did not approve") ||
 		strings.Contains(result, "approval error") {
 		return ExitCodeUserCancelled

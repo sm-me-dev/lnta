@@ -37,6 +37,12 @@ var redactors = []redaction{
 		"${1}Bearer [REDACTED]", false},
 	// sk-... API keys (OpenAI/Anthropic-style, may contain hyphens)
 	{regexp.MustCompile(`sk-[A-Za-z0-9_\-]{16,}`), "[REDACTED]", false},
+	// Well-known provider token formats (GitHub, GitLab, Slack, AWS, Google)
+	{regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_\-]{16,}|xox[abprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{35})\b`),
+		"[REDACTED]", false},
+	// JSON-style assignments: "password": "value"
+	{regexp.MustCompile(`(?i)("(?:password|passwd|secret|api[_-]?key|(?:access|refresh|auth)?[_-]?token|client[_-]?secret)"[ \t]*:[ \t]*")([^"]{3,})(")`),
+		"${1}[REDACTED]${3}", false},
 	// PEM private key blocks
 	{regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`),
 		"[REDACTED PRIVATE KEY BLOCK]", false},

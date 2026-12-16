@@ -136,9 +136,36 @@ func bwrapProbeArgs(home, cwd string) ([]string, error) {
 	return append(args, "sh", "-c", "cat /proc/self/attr/current"), nil
 }
 
+// probeBwrap decides whether the bwrap backend can be used at all. Unlike the
+// doctor-facing ProbeBwrap it deliberately does not scan the current project
+// tree: a symlink in an unrelated working directory must not make the backend
+// look unavailable (and silently downgrade to Landlock). Project credential
+// masking is still enforced, fail closed, by runBwrapEnv for project runs.
 func probeBwrap() error {
-	_, err := ProbeBwrap(3 * time.Second)
-	return err
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		return ErrBwrapNotFound
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	args, err := bwrapArgs(homeDir(), "", "/", nil)
+	if err != nil {
+		return err
+	}
+	args = append(args, "sh", "-c", "true")
+	cmd := exec.CommandContext(ctx, bwrap, args...)
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
+	ConfigureProcessGroup(cmd)
+	stderr := NewCappedBuffer(4096, 0, nil)
+	cmd.Stdout, cmd.Stderr = NewCappedBuffer(1024, 0, nil), stderr
+	started, err := StartChild("bwrap_backend_probe", cmd)
+	if err != nil {
+		return fmt.Errorf("start bwrap probe: %w", err)
+	}
+	if err := WaitChild("bwrap_backend_probe", cmd, started, ctx, nil, nil); err != nil {
+		return fmt.Errorf("%w: %v: %s", ErrBwrapBlocked, err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 // SandboxAvailable checks if bwrap sandboxing is available and working.
@@ -148,12 +175,53 @@ func SandboxAvailable() error {
 	return probeBwrap()
 }
 
+// IsSecretPath reports whether path is (or lies inside) one of the credential
+// locations that every sandbox backend hides. Callers use it to keep the
+// content of such files away from the model and from persisted run records,
+// even when a pack's allowed_paths lets a write target them.
+func IsSecretPath(path string) bool {
+	home := homeDir()
+	if home == "" || path == "" {
+		return false
+	}
+	check := func(p string) bool {
+		for _, d := range secretMaskDirs(home) {
+			if pathWithin(p, d) {
+				return true
+			}
+		}
+		for _, f := range secretMaskFiles(home) {
+			if filepath.Clean(p) == f {
+				return true
+			}
+		}
+		return false
+	}
+	clean := filepath.Clean(path)
+	if check(clean) {
+		return true
+	}
+	if real, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+		if check(filepath.Join(real, filepath.Base(clean))) {
+			return true
+		}
+	}
+	return false
+}
+
+// SecretMaskDirsRel and SecretMaskFilesRel return the home-relative credential
+// paths masked in every sandbox backend, so remote execution can mirror the
+// local policy instead of keeping its own (shorter) list.
+func SecretMaskDirsRel() []string  { return secretMaskDirs("") }
+func SecretMaskFilesRel() []string { return secretMaskFiles("") }
+
 // secretMaskDirs lists host directories masked over (empty tmpfs) inside the
 // sandbox so a prompt-injected command cannot exfiltrate credentials.
 func secretMaskDirs(home string) []string {
 	rel := []string{
 		".ssh", ".gnupg", ".aws", ".kube", ".azure", ".docker", ".oci", ".terraform.d",
-		".password-store", ".mozilla", ".thunderbird", ".vault",
+		".password-store", ".mozilla", ".thunderbird", ".vault", ".codex", ".claude",
+		filepath.Join(".config", "sops"),
 		filepath.Join(".config", "lnta"),
 		filepath.Join(".config", "gh"),
 		filepath.Join(".config", "gcloud"),
@@ -183,6 +251,8 @@ func secretMaskFiles(home string) []string {
 	rel := []string{
 		".git-credentials", ".netrc", ".npmrc", ".pypirc", ".vault-token",
 		".bash_history", ".zsh_history", ".python_history", ".psql_history",
+		".pgpass", ".my.cnf", ".s3cfg", ".boto", ".claude.json",
+		filepath.Join(".local", "share", "fish", "fish_history"),
 		".mysql_history", ".lesshst", ".viminfo", ".node_repl_history", ".sqlite_history",
 		".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zlogin", ".pam_environment",
 		filepath.Join(".config", "git", "credentials"),

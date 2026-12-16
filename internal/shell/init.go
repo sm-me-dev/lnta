@@ -60,11 +60,15 @@ const bashTemplate = `# LNTA Shell Integration for bash
 _lnta_prompt_command() {
     local exit_code=$?
     export _LNTA_LAST_EXIT=$exit_code
-    export _LNTA_LAST_CMD="${BASH_COMMAND}"
+    # BASH_COMMAND here would be this hook; the user's command is in history.
+    local last
+    last=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null | sed 's/^[ ]*[0-9]*[* ] *//')
+    export _LNTA_LAST_CMD="${last}"
+    return $exit_code
 }
-# Append to PROMPT_COMMAND (preserve existing)
+# Prepend to PROMPT_COMMAND so $? is still the user's command status.
 if [[ -n "${PROMPT_COMMAND:-}" ]]; then
-    PROMPT_COMMAND="${PROMPT_COMMAND}; _lnta_prompt_command"
+    PROMPT_COMMAND="_lnta_prompt_command; ${PROMPT_COMMAND}"
 else
     PROMPT_COMMAND="_lnta_prompt_command"
 fi

@@ -77,6 +77,7 @@ var (
 	dockerEnvPath    = "/.dockerenv"
 	containerEnvPath = "/run/.containerenv"
 	wslConfPath      = "/etc/wsl.conf"
+	systemdRunPath   = "/run/systemd/system" // exists only when systemd is PID 1 (sd_booted)
 )
 
 // detectWSL2 checks whether the current environment is WSL2.
@@ -123,6 +124,9 @@ func detectHeadlessSSH() bool {
 // detectSystemd checks if systemd is enabled in WSL2 environment.
 // Reads /etc/wsl.conf for systemd setting.
 func detectSystemd() bool {
+	if fi, err := os.Stat(systemdRunPath); err == nil && fi.IsDir() {
+		return true
+	}
 	data, err := os.ReadFile(wslConfPath)
 	if err != nil {
 		return false
@@ -135,11 +139,13 @@ func detectSystemd() bool {
 func ContainerRuntime() string {
 	if detectContainer() {
 		// Check for docker binary in PATH
-		if binaryInPath("docker", "") {
+		if _, err := os.Stat(containerEnvPath); err == nil {
+			return "podman"
+		}
+		if binaryInPath("docker", os.Getenv("PATH")) {
 			return "docker"
 		}
-		// Check for podman binary in PATH
-		if binaryInPath("podman", "") {
+		if binaryInPath("podman", os.Getenv("PATH")) {
 			return "podman"
 		}
 	}
@@ -229,10 +235,10 @@ func Fingerprint() (SystemContext, error) {
 	ctx := SystemContext{
 		Binaries: make(map[string]bool, len(wantedBins)),
 		// Environment detection flags default to false
-		IsWSL2:         false,
-		IsContainer:    false,
-		IsHeadlessSSH:  false,
-		SystemdEnabled: false,
+		IsWSL2:           false,
+		IsContainer:      false,
+		IsHeadlessSSH:    false,
+		SystemdEnabled:   false,
 		ContainerRuntime: "",
 		// Environment variables (cheap, no syscalls beyond getenv).
 		XDGCurrentDesktop: os.Getenv("XDG_CURRENT_DESKTOP"),

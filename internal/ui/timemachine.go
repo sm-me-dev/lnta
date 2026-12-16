@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/sm-me-dev/lnta/internal/audit"
 	"github.com/sm-me-dev/lnta/internal/sandbox"
+	"github.com/sm-me-dev/lnta/internal/shell"
 )
 
 // TimeMachineModel is the main model for the time-machine TUI.
@@ -424,7 +425,7 @@ func (m *TimeMachineModel) renderDetail() {
 			if cmd.ExitCode != 0 {
 				statusStr = errStyle.Render(fmt.Sprintf("✗ (%d)", cmd.ExitCode))
 			}
-			fmt.Fprintf(&b, "  %s [%s] %s\n", statusStr, cmd.Source, truncateString(cmd.Command, 60))
+			fmt.Fprintf(&b, "  %s [%s] %s\n", statusStr, cmd.Source, truncateString(shell.SanitizeForDisplay(cmd.Command), 60))
 			if cmd.Stdout != "" && len(cmd.Stdout) < 200 {
 				b.WriteString(mutedStyle.Render("    → " + strings.TrimSpace(cmd.Stdout) + "\n"))
 			}
@@ -461,11 +462,20 @@ func (m *TimeMachineModel) rollbackSelected() tea.Cmd {
 	return func() tea.Msg {
 		// H6: call the real RollbackRun (not just a status flag) so the
 		// filesystem is actually restored. Keyed by immutable run ID.
+		// RollbackRun deletes the whole snapshot directory, summary.json
+		// included, so load the summary first and re-save it afterwards with the
+		// new status. Updating it afterwards reported every successful rollback
+		// as a failure and made the run vanish from the list.
+		summary, loadErr := audit.LoadRunSummary(runID)
 		if err := sandbox.RollbackRun(runID); err != nil {
 			return rollbackResultMsg{err: err}
 		}
-		if err := audit.UpdateRunStatus(runID, audit.RunStatusRolledBack); err != nil {
-			return rollbackResultMsg{err: err}
+		if loadErr != nil {
+			return rollbackResultMsg{err: nil}
+		}
+		summary.Status = audit.RunStatusRolledBack
+		if err := audit.SaveRunSummary(runID, summary); err != nil {
+			return rollbackResultMsg{err: fmt.Errorf("rolled back, but could not record status: %w", err)}
 		}
 		return rollbackResultMsg{err: nil}
 	}
@@ -490,14 +500,14 @@ func (m *TimeMachineModel) exportRun() tea.Cmd {
 		// Export as markdown
 		mdPath := fmt.Sprintf("run-%s.md", run.RunID)
 		mdContent := exportMarkdown(run)
-		if err := os.WriteFile(mdPath, []byte(mdContent), 0o644); err != nil {
+		if err := os.WriteFile(mdPath, []byte(mdContent), 0o600); err != nil {
 			return exportResultMsg{err: err}
 		}
 
 		// Export as shell script
 		shPath := fmt.Sprintf("run-%s.sh", run.RunID)
 		shContent := exportShellScript(run)
-		if err := os.WriteFile(shPath, []byte(shContent), 0o755); err != nil {
+		if err := os.WriteFile(shPath, []byte(shContent), 0o700); err != nil {
 			return exportResultMsg{err: err}
 		}
 
@@ -626,7 +636,8 @@ func exportShellScript(run *audit.RunSummary) string {
 	fmt.Fprintf(&b, "cd %s\n\n", shellQuote(run.CWD))
 
 	for _, cmd := range run.CommandsExecuted {
-		if cmd.Source == "inspect_system" || cmd.Source == "mutate_system" {
+		// "host RAM query" is an internal marker, not a shell command.
+		if (cmd.Source == "inspect_system" || cmd.Source == "mutate_system") && cmd.Command != "host RAM query" {
 			fmt.Fprintf(&b, "# %s (exit %d)\n", cmd.Source, cmd.ExitCode)
 			b.WriteString(cmd.Command + "\n\n")
 		}

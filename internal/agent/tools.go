@@ -251,8 +251,14 @@ func inspectSystem(ctx context.Context, args json.RawMessage, deps ToolDeps) (st
 	if in.Scope != "project" {
 		return "", fmt.Errorf("inspect_system: unsupported scope %q", in.Scope)
 	}
+	if in.Query != "" {
+		return "", fmt.Errorf("inspect_system: query=%q is only valid with scope=host", in.Query)
+	}
 	if in.Command == "" {
 		return "", fmt.Errorf("inspect_system: project scope requires command")
+	}
+	if deps.Executor == nil {
+		return "INSPECT_BLOCKED: no target executor is configured. No command was run.", nil
 	}
 	if in.CWD == "" {
 		in.CWD = deps.CWD
@@ -357,7 +363,7 @@ func writeScopedFile(ctx context.Context, args json.RawMessage, deps ToolDeps) (
 			diff.TargetPath, diff.Created, diff.Mode, diff.SizeOld, diff.SizeNew)
 		if diff.Diff != "" {
 			b.WriteString("--- proposed unified diff ---\n")
-			b.WriteString(diff.Diff)
+			b.WriteString(modelVisibleDiff(diff.TargetPath, diff.Diff))
 		}
 		return b.String(), nil
 	}
@@ -399,7 +405,7 @@ func writeScopedFile(ctx context.Context, args json.RawMessage, deps ToolDeps) (
 			NewSHA256:  diff.NewSHA256,
 			SizeOld:    diff.SizeOld,
 			SizeNew:    diff.SizeNew,
-			Diff:       diff.Diff,
+			Diff:       modelVisibleDiff(diff.TargetPath, diff.Diff),
 		}
 		if err != nil {
 			fileDiff.Error = err.Error()
@@ -416,7 +422,19 @@ func writeScopedFile(ctx context.Context, args json.RawMessage, deps ToolDeps) (
 		return "", fmt.Errorf("write_scoped_file: %w", err)
 	}
 
-	return fmt.Sprintf("wrote %q (created=%v, mode=%o, size=%d, sha256=%s)\n%s", diff.TargetPath, diff.Created, diff.Mode, diff.SizeNew, diff.NewSHA256, diff.Diff), nil
+	return fmt.Sprintf("wrote %q (created=%v, mode=%o, size=%d, sha256=%s)\n%s", diff.TargetPath, diff.Created, diff.Mode, diff.SizeNew, diff.NewSHA256, modelVisibleDiff(diff.TargetPath, diff.Diff)), nil
+}
+
+// modelVisibleDiff returns the diff that may be shown to the model and stored
+// in run records. The human approval dialog always gets the real diff; but a
+// diff of a file inside a credential-masked location (for example ~/.ssh or
+// ~/.gnupg, which some packs may write) would reveal exactly the content the
+// sandbox hides, so only its existence is reported.
+func modelVisibleDiff(target, diff string) string {
+	if diff != "" && sandbox.IsSecretPath(target) {
+		return "[diff withheld: target is in a credential-masked location]\n"
+	}
+	return diff
 }
 
 type mutateInput struct {
@@ -435,6 +453,9 @@ func mutateSystem(ctx context.Context, args json.RawMessage, deps ToolDeps) (str
 	}
 	if in.Command == "" && in.Cmd != "" {
 		in.Command = in.Cmd
+	}
+	if strings.TrimSpace(in.Command) == "" {
+		return "", fmt.Errorf("mutate_system: command is required")
 	}
 	if in.CWD == "" {
 		in.CWD = deps.CWD
@@ -868,11 +889,19 @@ func nativeDesktopEntryVerify(ctx context.Context, target string) error {
 		}
 		execVal := strings.TrimPrefix(line, "Exec=")
 		execVal = stripDesktopFieldCodes(execVal)
-		fields := strings.Fields(execVal)
-		if len(fields) == 0 {
+		execVal = strings.TrimSpace(execVal)
+		bin := ""
+		if strings.HasPrefix(execVal, `"`) {
+			// Desktop Entry spec: a quoted first argument may contain spaces.
+			if end := strings.Index(execVal[1:], `"`); end >= 0 {
+				bin = execVal[1 : 1+end]
+			}
+		} else if fields := strings.Fields(execVal); len(fields) > 0 {
+			bin = fields[0]
+		}
+		if bin == "" {
 			continue
 		}
-		bin := fields[0]
 		if strings.Contains(bin, "/") {
 			info, err := os.Stat(bin)
 			if err != nil {
@@ -965,6 +994,9 @@ func previewScopedWriteMode(targetPath string, content []byte, mode os.FileMode,
 		if !fi.Mode().IsRegular() {
 			return diff, fmt.Errorf("target %q is not a regular file", resolved)
 		}
+		if fi.Size() > 1<<20 {
+			return diff, fmt.Errorf("scoped files are limited to %d bytes", 1<<20)
+		}
 		oldContent, err = os.ReadFile(resolved)
 		if err != nil {
 			return diff, err
@@ -1015,7 +1047,7 @@ func previewResolveTarget(targetPath string) (string, error) {
 
 // previewExpandPath replaces a leading ~ with the HOME directory.
 func previewExpandPath(p string) string {
-	if strings.HasPrefix(p, "~") {
+	if p == "~" || strings.HasPrefix(p, "~/") {
 		home := os.Getenv("HOME")
 		if home == "" {
 			if u, err := os.UserHomeDir(); err == nil {

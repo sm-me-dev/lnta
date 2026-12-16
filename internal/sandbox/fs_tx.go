@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1018,6 +1019,7 @@ func rollbackRemoteManifest(runID, remoteDir, dirName string) error {
 	}
 
 	ctx := context.Background()
+	var failures []error
 
 	// Process entries in reverse order
 	for i := len(m.Entries) - 1; i >= 0; i-- {
@@ -1026,8 +1028,7 @@ func rollbackRemoteManifest(runID, remoteDir, dirName string) error {
 			// Newly created file: delete it via SSH
 			cmd := fmt.Sprintf("rm -f %s", shellQuote(e.Path))
 			if err := runSSHDirect(ctx, user, host, port, cmd); err != nil {
-				// Log but continue
-				fmt.Fprintf(os.Stderr, "Warning: failed to delete remote file %q: %v\n", e.Path, err)
+				failures = append(failures, fmt.Errorf("delete remote file %q: %w", e.Path, err))
 			}
 			continue
 		}
@@ -1035,20 +1036,30 @@ func rollbackRemoteManifest(runID, remoteDir, dirName string) error {
 		if e.Backup == "" {
 			continue
 		}
+		if !filepath.IsLocal(e.Backup) {
+			failures = append(failures, fmt.Errorf("remote manifest backup %q escapes the snapshot directory", e.Backup))
+			continue
+		}
 		blobPath := filepath.Join(remoteDir, e.Backup)
 		blob, rerr := os.ReadFile(blobPath)
 		if rerr != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to read backup blob %q: %v\n", e.Backup, rerr)
+			failures = append(failures, fmt.Errorf("read backup blob %q: %w", e.Backup, rerr))
 			continue
 		}
 		// Write blob back via SSH. Stream bytes over stdin; no heredoc parser
 		// to confuse, so a backup blob containing "LNTA_EOF" cannot execute code.
 		writeScript := fmt.Sprintf("cat > %s", shellQuote(e.Path))
 		if err := runSSHDirectStdin(ctx, user, host, port, writeScript, bytes.NewReader(blob)); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to restore remote file %q: %v\n", e.Path, err)
+			failures = append(failures, fmt.Errorf("restore remote file %q: %w", e.Path, err))
 		}
 	}
 
+	// Returning an error keeps the snapshot directory (and its backups) so the
+	// undo can be retried; deleting it after a partial failure would destroy
+	// the only copy of the original content.
+	if len(failures) > 0 {
+		return fmt.Errorf("remote rollback incomplete; snapshot kept for retry: %w", errors.Join(failures...))
+	}
 	return nil
 }
 

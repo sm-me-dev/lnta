@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -177,7 +178,11 @@ func SaveCredentialsFile(path, apiKey string) error {
 		return err
 	}
 	content := fmt.Sprintf("api_key: %s\n", strings.TrimSpace(apiKey))
-	return os.WriteFile(path, []byte(content), 0600)
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		return err
+	}
+	// WriteFile keeps the mode of a pre-existing file; force 0600 regardless.
+	return os.Chmod(path, 0600)
 }
 
 // SaveSecret attempts to store the API key in the OS Keyring (via zalando/go-keyring).
@@ -268,7 +273,8 @@ func SaveConfigFile(configDir string, cfg *Config) error {
 
 // LoadConfig loads the agent config from ~/.config/lnta/config.yaml and credentials/keyring,
 // applying sensible defaults and environment variable overrides:
-//   LNTA_API_KEY, LNTA_BASE_URL, LNTA_MODEL.
+//
+//	LNTA_API_KEY, LNTA_BASE_URL, LNTA_MODEL.
 //
 // A missing config file is not an error; defaults, keyring/credentials, and env vars are used.
 func LoadConfig() (*Config, error) {
@@ -298,7 +304,11 @@ func LoadConfigDir(dir string) (*Config, error) {
 
 		if data, rerr := os.ReadFile(configPath); rerr == nil {
 			var cf configFile
-			if jerr := yaml.Unmarshal(data, &cf); jerr == nil {
+			if jerr := yaml.Unmarshal(data, &cf); jerr != nil {
+				// Silently falling back to defaults could send a stored key to
+				// the default provider instead of the configured one.
+				return nil, fmt.Errorf("parse %s: %w", configPath, jerr)
+			} else {
 				if cf.APIKey != "" {
 					cfg.APIKey = cf.APIKey
 				}
@@ -352,10 +362,21 @@ func LoadConfigDir(dir string) (*Config, error) {
 		cfg.LocalModels = discoveredModels
 	}
 
-	if cfg.APIKey == "" {
+	if cfg.APIKey == "" && !isLocalOllamaURL(cfg.BaseURL) {
 		return nil, ErrNoAPIKey
 	}
 	return cfg, nil
+}
+
+// isLocalOllamaURL reports whether baseURL targets a loopback Ollama server,
+// which does not authenticate and therefore needs no API key.
+func isLocalOllamaURL(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	return (host == "127.0.0.1" || host == "localhost" || host == "::1") && u.Port() == "11434"
 }
 
 // DiscoverLocalOllama probes http://127.0.0.1:11434/api/tags with a 150ms timeout
@@ -375,7 +396,7 @@ func DiscoverLocalOllama() ([]LocalOllamaModel, bool, error) {
 		return nil, false, fmt.Errorf("ollama returned status %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, false, err
 	}

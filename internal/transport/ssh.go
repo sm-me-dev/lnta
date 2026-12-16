@@ -43,9 +43,11 @@ func NewSSHExecutor(target, runID, cwd string) (*SSHExecutor, error) {
 	}
 	if colon := strings.LastIndex(userHostPort, ":"); colon != -1 {
 		host = userHostPort[:colon]
-		if p, err := strconv.Atoi(userHostPort[colon+1:]); err == nil {
-			port = p
+		p, err := strconv.Atoi(userHostPort[colon+1:])
+		if err != nil {
+			return nil, fmt.Errorf("invalid SSH target %q: port must be a number", target)
 		}
+		port = p
 	} else {
 		host = userHostPort
 	}
@@ -168,35 +170,60 @@ func (e *SSHExecutor) RunReadOnlyEnv(ctx context.Context, cmdStr string, project
 		return sandbox.CommandResult{}, err
 	}
 	result, err := runSystemSSH(ctx, e.user, e.host, strconv.Itoa(e.port), remoteCmd, nil, timeout)
-	if err != nil {
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
 		return sandbox.CommandResult{}, err
 	}
-
-	return sandbox.CommandResult{
+	// A non-zero remote exit keeps its captured output so the caller can show
+	// stderr; the error is still returned for exit-status handling.
+	res := sandbox.CommandResult{
 		Stdout:    result.Stdout,
 		Stderr:    result.Stderr,
 		ExitCode:  result.ExitCode,
 		Duration:  result.Duration,
 		Truncated: result.Truncated,
-	}, nil
+	}
+	return res, err
 }
 
-// buildRemoteCommand wraps the command for remote execution with sandboxing if bwrap available.
+// remoteSandboxScript runs under /bin/sh on the remote host (so the login
+// shell of the remote account is irrelevant). Positional arguments:
+// $1 command, $2 working directory, $3 home, then pre-built --setenv triples.
+// Masks are added only for paths that exist: bwrap cannot create mount points
+// on its read-only root, so masking an absent path would abort every command.
+const remoteSandboxScript = `cmd=$1; cwd=$2; home=$3; shift 3
+for m in %s; do
+  r=$(readlink -f -- "$home/$m" 2>/dev/null) && [ -d "$r" ] && set -- "$@" --tmpfs "$r"
+done
+for f in %s; do
+  r=$(readlink -f -- "$home/$f" 2>/dev/null) && [ -f "$r" ] && set -- "$@" --ro-bind /dev/null "$r"
+done
+for f in %s; do
+  r=$(readlink -f -- "$cwd/$f" 2>/dev/null) && [ -f "$r" ] && set -- "$@" --ro-bind /dev/null "$r"
+done
+exec bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /var/tmp --tmpfs /run --unshare-user --unshare-pid --unshare-net --unshare-ipc --unshare-uts --cap-drop ALL --new-session --die-with-parent --clearenv --setenv PATH /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --setenv HOME /tmp/lnta-home --dir /tmp/lnta-home --chdir "$cwd" "$@" -- /bin/sh -c "$cmd"`
+
+var remoteProjectSecretNames = []string{".env", ".env.local", ".env.production", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".gitconfig", ".bashrc", ".bash_profile", ".zshrc", ".zprofile"}
+
+// buildRemoteCommand wraps the command for remote execution inside bwrap.
 func (e *SSHExecutor) buildRemoteCommand(cmdStr, cwd string, extraEnv []string) (string, error) {
 	if e.fingerprint == nil || !e.fingerprint.HasBwrap {
 		return "", fmt.Errorf("remote sandbox unavailable: protected command refused")
 	}
-	if cwd == "" {
+	home := e.fingerprint.Home
+	if cwd == "" || cwd == "." {
 		cwd = e.cwd
 	}
-	if cwd == "" {
-		cwd = e.fingerprint.Home
+	if cwd == "" || cwd == "." {
+		cwd = home
+	}
+	if !filepath.IsAbs(cwd) {
+		cwd = filepath.Join(home, cwd)
 	}
 	if !filepath.IsAbs(cwd) || filepath.Clean(cwd) != cwd {
 		return "", fmt.Errorf("invalid remote working directory")
 	}
-	args := []string{"bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp", "--tmpfs", "/run", "--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL", "--new-session", "--die-with-parent", "--clearenv", "--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "--setenv", "HOME", "/tmp/lnta-home", "--chdir", cwd}
-	args = append(args, "--dir", "/tmp/lnta-home")
+	args := []string{cmdStr, cwd, home}
 	for _, item := range extraEnv {
 		key, value, ok := strings.Cut(item, "=")
 		if !ok || !validSandboxEnvKey(key) || strings.ContainsRune(value, 0) {
@@ -204,20 +231,20 @@ func (e *SSHExecutor) buildRemoteCommand(cmdStr, cwd string, extraEnv []string) 
 		}
 		args = append(args, "--setenv", key, value)
 	}
-	for _, secret := range []string{".ssh", ".gnupg", ".aws", ".kube", ".config/lnta", ".config/gcloud", ".azure"} {
-		args = append(args, "--tmpfs", filepath.Join(e.fingerprint.Home, secret))
+	words := func(list []string) string {
+		quoted := make([]string, len(list))
+		for i, item := range list {
+			quoted[i] = shellQuote(item)
+		}
+		return strings.Join(quoted, " ")
 	}
-	// Mask common credential/config files at the remote working directory.
-	// --ro-bind-try makes absent paths harmless while overlaying existing files
-	// with /dev/null inside the sandbox.
-	for _, secret := range []string{".env", ".env.local", ".env.production", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".gitconfig", ".bashrc", ".bash_profile", ".zshrc", ".zprofile"} {
-		args = append(args, "--ro-bind-try", "/dev/null", filepath.Join(cwd, secret))
+	script := fmt.Sprintf(remoteSandboxScript,
+		words(sandbox.SecretMaskDirsRel()), words(sandbox.SecretMaskFilesRel()), words(remoteProjectSecretNames))
+	quoted := []string{"/bin/sh", "-c", shellQuote(script), "lnta-sandbox"}
+	for _, arg := range args {
+		quoted = append(quoted, shellQuote(arg))
 	}
-	args = append(args, "--", "/bin/sh", "-c", cmdStr)
-	quoted := make([]string, len(args))
-	for i, arg := range args {
-		quoted[i] = shellQuote(arg)
-	}
+	quoted[0] = "/bin/sh"
 	return strings.Join(quoted, " "), nil
 }
 

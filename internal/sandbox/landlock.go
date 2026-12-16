@@ -113,7 +113,10 @@ func ProbeLandlockExecution(timeout time.Duration) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_, err = runLandlockEnv(ctx, "true", cwd, timeout, nil)
+	// Host-style probe: the execution path is what is under test, not the
+	// credential scan of whatever directory the caller happens to be in.
+	_ = cwd
+	_, err = runLandlockProjectEnv(ctx, "true", "", "/usr", timeout, nil)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrLandlockExecutionProbe, err)
 	}
@@ -304,6 +307,12 @@ func buildLandlockConfig(projectRoot, cwd, home, tmp, cmdStr string, extraEnv []
 	}
 
 	deny := map[string]bool{}
+	// Never grant the live process tables, runtime sockets/secrets, or device
+	// nodes through a broad ancestor grant (cwd or project root of "/"). The
+	// explicit /dev/null, /dev/zero, ... file rules above are unaffected.
+	for _, p := range []string{"/proc", "/run", "/dev", "/tmp", "/var/tmp"} {
+		deny[p] = true
+	}
 	// M4: exclude sensitive system directories under /etc
 	for _, p := range []string{
 		"/etc/ssh",
@@ -317,11 +326,14 @@ func buildLandlockConfig(projectRoot, cwd, home, tmp, cmdStr string, extraEnv []
 		deny[p] = true
 	}
 	if home != "" {
+		// Landlock rights follow the real path, and symlinks are skipped by the
+		// walker, so a masked path that is a symlink (dotfile managers) must
+		// have its resolved target denied too, as the bwrap backend does.
 		for _, d := range secretMaskDirs(home) {
-			deny[d] = true
+			denyWithResolved(deny, d)
 		}
 		for _, f := range secretMaskFiles(home) {
-			deny[f] = true
+			denyWithResolved(deny, f)
 		}
 	}
 	var projectSecrets []string
@@ -337,8 +349,11 @@ func buildLandlockConfig(projectRoot, cwd, home, tmp, cmdStr string, extraEnv []
 	}
 	ancestors := map[string]bool{}
 	for p := range deny {
-		for d := filepath.Dir(p); d != "/" && d != "."; d = filepath.Dir(d) {
+		for d := filepath.Dir(p); d != "."; d = filepath.Dir(d) {
 			ancestors[d] = true
+			if d == "/" {
+				break
+			}
 		}
 	}
 
@@ -359,7 +374,7 @@ func buildLandlockConfig(projectRoot, cwd, home, tmp, cmdStr string, extraEnv []
 		}
 	}
 	if projectRoot == "" && cwd != "" {
-		covered := false
+		covered := pathWithin(cwd, "/proc") || pathWithin(cwd, "/run") || pathWithin(cwd, "/dev")
 		for _, root := range roots {
 			if pathWithin(cwd, root) {
 				covered = true
@@ -394,6 +409,15 @@ func buildLandlockConfig(projectRoot, cwd, home, tmp, cmdStr string, extraEnv []
 		return landlockConfig{}, err
 	}
 	return cfg, nil
+}
+
+// denyWithResolved denies p and, when p (or one of its parents) is a symlink,
+// the fully resolved real path as well.
+func denyWithResolved(deny map[string]bool, p string) {
+	deny[p] = true
+	if real, err := filepath.EvalSymlinks(p); err == nil && real != p {
+		deny[real] = true
+	}
 }
 
 func pathWithin(path, root string) bool {

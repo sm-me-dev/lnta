@@ -315,7 +315,7 @@ func (o *Orchestrator) Run(ctx context.Context, prompt string, pipeContext strin
 			Stdout:    res.Stdout,
 			Stderr:    res.Stderr,
 			Timestamp: time.Now().UTC(),
-			Source:    "verify_cmd",
+			Source:    "context_cmd",
 			Truncated: res.Truncated,
 		})
 	}
@@ -963,6 +963,9 @@ func estimatePromptTokens(messages []openai.ChatCompletionMessage, tools []opena
 	var totalChars int
 	for _, msg := range messages {
 		totalChars += len(msg.Content)
+		for _, call := range msg.ToolCalls {
+			totalChars += len(call.ID) + len(call.Function.Name) + len(call.Function.Arguments)
+		}
 	}
 	// Add estimate for tool definitions
 	for _, tool := range tools {

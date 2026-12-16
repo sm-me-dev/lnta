@@ -7,14 +7,16 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"regexp"
 	"strings"
 	"time"
 
+	lnta "github.com/sm-me-dev/lnta"
 	"github.com/sm-me-dev/lnta/internal/packs"
 	"github.com/sm-me-dev/lnta/internal/sandbox"
 )
@@ -110,48 +112,75 @@ func NewServer(userConfigDir string, embeddedPacks embed.FS) (*Server, error) {
 	}, nil
 }
 
-// Run starts the MCP server loop.
+// maxRequestBytes bounds a single JSON-RPC line.
+const maxRequestBytes = 8 << 20
+
+// Run starts the MCP server loop. Reading happens on its own goroutine so a
+// shutdown signal is honoured even while blocked waiting for the next request.
 func (s *Server) Run(ctx context.Context) error {
-	// Handle shutdown signals
 	sigCtx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
+
+	type lineResult struct {
+		line string
+		err  error
+		eof  bool
+	}
+	lines := make(chan lineResult)
+	go func() {
+		scanner := bufio.NewScanner(s.stdin)
+		scanner.Buffer(make([]byte, 64*1024), maxRequestBytes)
+		for scanner.Scan() {
+			select {
+			case lines <- lineResult{line: scanner.Text()}:
+			case <-sigCtx.Done():
+				return
+			}
+		}
+		select {
+		case lines <- lineResult{eof: true, err: scanner.Err()}:
+		case <-sigCtx.Done():
+		}
+	}()
 
 	for {
 		select {
 		case <-sigCtx.Done():
-			return sigCtx.Err()
-		default:
-			line, err := s.stdin.ReadString('\n')
-			if err != nil {
-				if err == io.EOF {
-					return nil
+			return nil
+		case item := <-lines:
+			if item.eof {
+				if item.err != nil {
+					return fmt.Errorf("read stdin: %w", item.err)
 				}
-				return fmt.Errorf("read stdin: %w", err)
+				return nil
 			}
-
-			line = strings.TrimSpace(line)
+			line := strings.TrimSpace(item.line)
 			if line == "" {
 				continue
 			}
-
 			var req jsonrpcRequest
 			if err := json.Unmarshal([]byte(line), &req); err != nil {
 				s.writeError(nil, -32700, "Parse error", err.Error())
 				continue
 			}
-
 			if req.JSONRPC != "2.0" {
 				s.writeError(req.ID, -32600, "Invalid Request", "jsonrpc must be '2.0'")
 				continue
 			}
-
 			s.handleRequest(sigCtx, &req)
 		}
 	}
 }
 
 func (s *Server) handleRequest(ctx context.Context, req *jsonrpcRequest) {
+	// A request without an id is a notification: JSON-RPC forbids any reply,
+	// including errors for unknown methods.
+	if len(req.ID) == 0 {
+		return
+	}
 	switch req.Method {
+	case "ping":
+		s.writeResult(req.ID, map[string]interface{}{})
 	case "initialize":
 		s.handleInitialize(req)
 	case "initialized":
@@ -179,7 +208,7 @@ func (s *Server) handleInitialize(req *jsonrpcRequest) {
 		},
 		ServerInfo: map[string]string{
 			"name":    "lnta",
-			"version": "1.0.0",
+			"version": lnta.Version,
 		},
 	}
 	s.writeResult(req.ID, result)
@@ -292,7 +321,7 @@ func (s *Server) toolInspectSandboxed(ctx context.Context, args map[string]inter
 	}
 
 	res, err := sandbox.RunReadOnlyProjectEnv(ctx, command, s.projectRoot, cwd, 0, nil)
-	if err != nil {
+	if err != nil && !commandExited(err) {
 		return toolCallResult{}, fmt.Errorf("sandbox execution failed: %w", err)
 	}
 
@@ -369,7 +398,7 @@ func (s *Server) toolVerifyTask(ctx context.Context, args map[string]interface{}
 
 	cwd := "."
 	res, err := sandbox.RunReadOnlyProjectEnv(ctx, pack.VerifyCmd, s.projectRoot, cwd, 2*time.Minute, verifyEnv)
-	if err != nil {
+	if err != nil && !commandExited(err) {
 		return toolCallResult{}, fmt.Errorf("verify_cmd execution failed: %w", err)
 	}
 
@@ -400,6 +429,18 @@ func (s *Server) toolVerifyTask(ctx context.Context, args map[string]interface{}
 		Content: []toolContent{{Type: "text", Text: b.String()}},
 		IsError: res.ExitCode != 0,
 	}, nil
+}
+
+// commandExited reports whether err only says the sandboxed command finished
+// with a non-zero status (its output is still a valid result), as opposed to
+// a sandbox, timeout, or output-limit failure.
+func commandExited(err error) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, sandbox.ErrOutputLimit) &&
+		!errors.Is(err, sandbox.ErrProcessGroupCleanup)
 }
 
 var mcpVerifyPlaceholder = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)

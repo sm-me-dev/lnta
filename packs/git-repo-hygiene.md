@@ -20,7 +20,7 @@ required_bins:
   - git
   - less
 context_cmd: git --version
-verify_cmd: git status --short | grep -q "${branch_name}" && echo "repo state verified"
+verify_cmd: git status --short --branch | grep -qF -- "${branch_name}" && echo "repo state verified"
 ---
 # Git Repository Hygiene
 

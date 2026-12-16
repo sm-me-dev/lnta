@@ -2,6 +2,7 @@ package fingerprint
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -131,6 +132,9 @@ func TestDetectHeadlessSSH(t *testing.T) {
 func TestDetectSystemd(t *testing.T) {
 	origConf := wslConfPath
 	defer func() { wslConfPath = origConf }()
+	origRun := systemdRunPath
+	defer func() { systemdRunPath = origRun }()
+	systemdRunPath = "/nonexistent/run/systemd/system"
 
 	// No wsl.conf -> systemd not enabled.
 	wslConfPath = "/nonexistent/wsl.conf"
@@ -175,11 +179,29 @@ func TestContainerRuntime(t *testing.T) {
 		t.Errorf("expected empty container runtime, got %q", got)
 	}
 
-	// Container detected but no runtime binary in PATH (empty path) -> "".
+	// Container detected but no runtime binary in PATH -> "".
+	t.Setenv("PATH", t.TempDir())
 	dockerEnvPath = t.TempDir()
 	containerEnvPath = "/nonexistent/containerenv"
 	if got := ContainerRuntime(); got != "" {
 		t.Errorf("expected empty container runtime when no binary found, got %q", got)
+	}
+
+	// Podman marker file identifies podman even without a CLI in PATH.
+	containerEnvPath = t.TempDir()
+	if got := ContainerRuntime(); got != "podman" {
+		t.Errorf("expected podman for /run/.containerenv, got %q", got)
+	}
+
+	// A docker CLI in PATH is found (PATH was previously never consulted).
+	containerEnvPath = "/nonexistent/containerenv"
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	if got := ContainerRuntime(); got != "docker" {
+		t.Errorf("expected docker when the CLI is in PATH, got %q", got)
 	}
 }
 
@@ -187,18 +209,18 @@ func TestContainerRuntime(t *testing.T) {
 // WSL2, container, and headless SSH constraint sections.
 func TestStringIncludesEnvironmentConstraints(t *testing.T) {
 	ctx := SystemContext{
-		DistroID:      "ubuntu",
-		DistroVer:     "22.04",
-		PrettyName:    "Ubuntu 22.04 LTS",
-		Shell:         "/bin/bash",
-		Home:          "/home/user",
-		CWD:           "/home/user",
-		Username:      "user",
-		UID:           1000,
-		GID:           1000,
-		IsWSL2:        true,
+		DistroID:       "ubuntu",
+		DistroVer:      "22.04",
+		PrettyName:     "Ubuntu 22.04 LTS",
+		Shell:          "/bin/bash",
+		Home:           "/home/user",
+		CWD:            "/home/user",
+		Username:       "user",
+		UID:            1000,
+		GID:            1000,
+		IsWSL2:         true,
 		SystemdEnabled: false,
-		Binaries:      map[string]bool{"systemctl": true},
+		Binaries:       map[string]bool{"systemctl": true},
 	}
 	s := ctx.String()
 	if !strings.Contains(s, "Environment: WSL2") {
@@ -213,19 +235,19 @@ func TestStringIncludesEnvironmentConstraints(t *testing.T) {
 
 	// Container without systemd.
 	ctx2 := SystemContext{
-		DistroID:       "alpine",
-		DistroVer:      "3.18",
-		PrettyName:     "Alpine Linux 3.18",
-		Shell:          "/bin/sh",
-		Home:           "/root",
-		CWD:            "/root",
-		Username:       "root",
-		UID:            0,
-		GID:            0,
-		IsContainer:    true,
+		DistroID:         "alpine",
+		DistroVer:        "3.18",
+		PrettyName:       "Alpine Linux 3.18",
+		Shell:            "/bin/sh",
+		Home:             "/root",
+		CWD:              "/root",
+		Username:         "root",
+		UID:              0,
+		GID:              0,
+		IsContainer:      true,
 		ContainerRuntime: "podman",
-		SystemdEnabled: false,
-		Binaries:       map[string]bool{"systemctl": false},
+		SystemdEnabled:   false,
+		Binaries:         map[string]bool{"systemctl": false},
 	}
 	s2 := ctx2.String()
 	if !strings.Contains(s2, "Environment: Container") {
@@ -237,17 +259,17 @@ func TestStringIncludesEnvironmentConstraints(t *testing.T) {
 
 	// Headless SSH.
 	ctx3 := SystemContext{
-		DistroID:   "debian",
-		DistroVer:  "12",
-		PrettyName: "Debian 12",
-		Shell:      "/bin/bash",
-		Home:       "/home/user",
-		CWD:        "/home/user",
-		Username:   "user",
-		UID:        1000,
-		GID:        1000,
+		DistroID:      "debian",
+		DistroVer:     "12",
+		PrettyName:    "Debian 12",
+		Shell:         "/bin/bash",
+		Home:          "/home/user",
+		CWD:           "/home/user",
+		Username:      "user",
+		UID:           1000,
+		GID:           1000,
 		IsHeadlessSSH: true,
-		Binaries:    map[string]bool{},
+		Binaries:      map[string]bool{},
 	}
 	s3 := ctx3.String()
 	if !strings.Contains(s3, "Environment: Headless SSH Session") {
@@ -264,4 +286,14 @@ func filepathJoin(dir, file string) string {
 		return dir + file
 	}
 	return dir + "/" + file
+}
+
+func TestDetectSystemdUsesBootedRuntimeDirectory(t *testing.T) {
+	origConf, origRun := wslConfPath, systemdRunPath
+	defer func() { wslConfPath, systemdRunPath = origConf, origRun }()
+	wslConfPath = "/nonexistent/wsl.conf"
+	systemdRunPath = t.TempDir()
+	if !detectSystemd() {
+		t.Fatal("a booted systemd (runtime directory present) must be detected without wsl.conf")
+	}
 }

@@ -73,10 +73,24 @@ func NewRouter(embedFS embed.FS, packGlob string, userDir string) (*Router, erro
 	}
 
 	if userDir != "" {
-		userPacks, err := loadDir(userDir)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("load user packs from %s: %w", userDir, err)
+		// Documented location is <config>/packs/; packs placed directly in
+		// <config>/ keep working. The packs/ subdirectory wins on id clashes.
+		var userPacks []Pack
+		for _, dir := range []string{userDir, filepath.Join(userDir, "packs")} {
+			found, err := loadDir(dir)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return nil, fmt.Errorf("load user packs from %s: %w", dir, err)
+			}
+			seenInDir := make(map[string]bool, len(found))
+			for _, fp := range found {
+				if seenInDir[fp.ID] {
+					return nil, fmt.Errorf("duplicate user pack id %q", fp.ID)
+				}
+				seenInDir[fp.ID] = true
+			}
+			userPacks = append(userPacks, found...)
 		}
+		userPacks = dedupeUserPacks(userPacks)
 		// Override embedded packs by id.
 		byID := make(map[string]*Pack, len(loaded))
 		for i := range loaded {
@@ -101,6 +115,24 @@ func NewRouter(embedFS embed.FS, packGlob string, userDir string) (*Router, erro
 		r.byID[loaded[i].ID] = &loaded[i]
 	}
 	return r, nil
+}
+
+// dedupeUserPacks keeps the last definition of each id (later directories
+// override earlier ones) but still rejects duplicates within one file set via
+// the caller's ordering: identical ids from the same directory are an error
+// detected by loadDir ordering, so only cross-directory overrides collapse.
+func dedupeUserPacks(in []Pack) []Pack {
+	last := make(map[string]int, len(in))
+	for i, p := range in {
+		last[p.ID] = i
+	}
+	out := make([]Pack, 0, len(last))
+	for i, p := range in {
+		if last[p.ID] == i {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // packsFromMap converts a map to a deterministic slice sorted by id.
@@ -298,6 +330,7 @@ func (r *Router) SelectPacks(prompt string, sys fingerprint.SystemContext) ([]Pa
 // add weight when the full phrase (all consecutive bigrams) appears.
 func scorePack(p Pack, promptTokens []string, promptBigrams map[string]bool) int {
 	score := 0
+	promptSet := tokenSet(promptTokens)
 	for _, trigger := range p.Triggers {
 		t := strings.ToLower(strings.TrimSpace(trigger))
 		if t == "" {
@@ -308,7 +341,7 @@ func scorePack(p Pack, promptTokens []string, promptBigrams map[string]bool) int
 			continue
 		}
 		if len(tTokens) == 1 {
-			if tokenSet(promptTokens)[tTokens[0]] {
+			if promptSet[tTokens[0]] {
 				score += 2
 			}
 			continue

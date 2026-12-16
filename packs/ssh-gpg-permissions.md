@@ -23,7 +23,7 @@ required_bins:
   - ssh-keygen
   - gpg
   - stat
-context_cmd: ssh -V 2>&1 | head -1 && ssh-keygen --version && gpg --version
+context_cmd: ssh -V 2>&1 | head -1 && command -v ssh-keygen && gpg --version
 verify_cmd: stat -c "%a" ~/.ssh | grep -q "^700$" && stat -c "%a" ~/.ssh/id_ed25519 2>/dev/null | grep -q "^600$" && echo "ssh permissions OK"
 ---
 # SSH and GPG Permissions

@@ -4,6 +4,7 @@ package packs
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -446,7 +447,9 @@ func validateContextCmd(pack *Pack, result *ValidationResult) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	res, err := sandbox.RunReadOnly(ctx, pack.ContextCmd, "/tmp", 0)
+	// Host-style run: a context_cmd is not a project inspection, and scanning
+	// an unrelated directory (e.g. /tmp) for credentials would refuse to run.
+	res, err := sandbox.RunReadOnlyHost(ctx, pack.ContextCmd, "/", 0)
 	if err != nil {
 		// Sandbox might not be available in all test environments
 		if errors.Is(err, sandbox.ErrBwrapNotFound) || errors.Is(err, sandbox.ErrBwrapBlocked) {
@@ -540,24 +543,40 @@ func FormatValidationResults(results []ValidationResult, config ValidatorConfig)
 	return b.String()
 }
 
-// FormatValidationResultsJSON formats results as JSON.
+// FormatValidationResultsJSON formats results as JSON (properly escaped).
 func FormatValidationResultsJSON(results []ValidationResult) (string, error) {
-	// Use a simple manual JSON for now
-	var b strings.Builder
-	b.WriteString("[\n")
+	out := make([]ValidationResult, len(results))
 	for i, r := range results {
-		if i > 0 {
-			b.WriteString(",\n")
+		if r.Issues == nil {
+			r.Issues = []ValidationIssue{}
 		}
-		fmt.Fprintf(&b, `  {"pack_id": "%s", "path": "%s", "valid": %t, "issues": [`, r.PackID, r.Path, r.Valid)
-		for j, issue := range r.Issues {
-			if j > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, `{"severity": "%s", "field": "%s", "message": "%s"}`, issue.Severity, issue.Field, issue.Message)
+		if r.Warnings == nil {
+			r.Warnings = []ValidationIssue{}
 		}
-		b.WriteString("]}")
+		out[i] = r
 	}
-	b.WriteString("\n]")
-	return b.String(), nil
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// HasValidationFailures reports whether any result is invalid or, in strict
+// mode, carries any warning-severity finding.
+func HasValidationFailures(results []ValidationResult, strict bool) bool {
+	for _, r := range results {
+		if !r.Valid {
+			return true
+		}
+		if !strict {
+			continue
+		}
+		for _, w := range append(append([]ValidationIssue{}, r.Issues...), r.Warnings...) {
+			if w.Severity == SeverityWarning {
+				return true
+			}
+		}
+	}
+	return false
 }

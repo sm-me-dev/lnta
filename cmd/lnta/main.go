@@ -78,6 +78,12 @@ Use --interactive (-i) to launch the Time Machine TUI for selecting which run to
 			}
 			fmt.Printf("No run_id specified; reverting most recent run %q\n", runID)
 		}
+		if runID != filepath.Base(runID) || runID == "." || runID == ".." {
+			return fmt.Errorf("invalid run id %q", runID)
+		}
+		if _, err := os.Stat(filepath.Join(snapshotRoot(), runID)); err != nil {
+			return fmt.Errorf("no snapshot for run %q (nothing to undo)", runID)
+		}
 		if err := sandbox.RollbackRun(runID); err != nil {
 			return fmt.Errorf("undo %q: %w", runID, err)
 		}
@@ -159,6 +165,18 @@ Use --local flag with a prompt to force 100% offline execution via the best dete
 // runLocalOllama executes a prompt 100% offline using the best detected local
 // Ollama model. It never contacts a remote LLM provider.
 func runLocalOllama(prompt string, commandOnly bool) error {
+	if sshTarget != "" {
+		return agent.NewExitError(agent.ExitCodeGeneralError,
+			fmt.Errorf("--local cannot be combined with --ssh: offline mode only runs on this machine"))
+	}
+	var pipeContext string
+	if shell.IsStdinPipe() {
+		ctx, _, err := shell.ReadPipeContext(os.Stdin)
+		if err != nil {
+			return agent.NewExitError(agent.ExitCodeGeneralError, fmt.Errorf("read pipe context: %w", err))
+		}
+		pipeContext = ctx
+	}
 	discovered, _, err := agent.DiscoverLocalOllama()
 	if err != nil {
 		return fmt.Errorf("ollama discovery failed: %w. Start Ollama at http://127.0.0.1:11434/", err)
@@ -247,7 +265,7 @@ func runLocalOllama(prompt string, commandOnly bool) error {
 	ctx, cancel := agent.WithSignalCancellation()
 	defer cancel()
 
-	result, runErr := o.Run(ctx, prompt, "", commandOnly || jsonOutput)
+	result, runErr := o.Run(ctx, prompt, pipeContext, commandOnly || jsonOutput)
 	summary := o.RunSummary()
 
 	exitCode := agent.DetermineExitCode(runErr, result, summary)
@@ -368,18 +386,8 @@ If PATH is a file, validates that specific pack.`,
 			fmt.Print(packs.FormatValidationResults(results, config))
 		}
 
-		// Exit with error code if any pack is invalid
-		hasInvalid := false
-		for _, r := range results {
-			if !r.Valid {
-				hasInvalid = true
-				break
-			}
-		}
-		if hasInvalid {
-			if config.StrictMode {
-				os.Exit(1)
-			}
+		// Exit non-zero if any pack is invalid (or, with --strict, has warnings).
+		if packs.HasValidationFailures(results, config.StrictMode) {
 			return fmt.Errorf("one or more packs failed validation")
 		}
 
@@ -430,10 +438,7 @@ var sandboxExecCmd = &cobra.Command{
 	Short:  "Internal: Landlock sandbox executor (do not call directly)",
 	Hidden: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := sandbox.LandlockExecCommand(); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
+		os.Exit(sandbox.LandlockExecMain())
 		return nil
 	},
 	SilenceUsage:  true,
@@ -474,8 +479,8 @@ var fixCmd = &cobra.Command{
 		lastExit := os.Getenv("_LNTA_LAST_EXIT")
 
 		if lastCmd == "" || lastExit == "" {
-			fmt.Println("No previous command to fix. Run a command first.")
-			os.Exit(1)
+			return agent.NewExitError(agent.ExitCodeGeneralError,
+				fmt.Errorf("no previous command to fix; run a command first"))
 		}
 
 		// Parse exit code
@@ -564,6 +569,10 @@ Use "lnta models" to list configured remote models and auto-discovered local Oll
 Use "lnta --local <prompt>" to force 100% offline execution via the best detected local Ollama model.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if len(args) == 0 {
+			// `lnta --local "<prompt>"`: cobra binds the prompt to the flag value.
+			if localModelFlag != "" {
+				return runLocalOllama(localModelFlag, commandOnly)
+			}
 			return cmd.Help()
 		}
 		return runPrompt(cmd, args)
@@ -755,7 +764,7 @@ func runPrompt(cmd *cobra.Command, args []string) error {
 
 	// Trigger lightweight automatic storage garbage collection in background
 	if cfg != nil {
-		go audit.AutoGC(cfg.GCMaxRuns, cfg.GCMaxMB)
+		audit.AutoGC(cfg.GCMaxRuns, cfg.GCMaxMB)
 	}
 
 	if jsonOutput {
@@ -804,7 +813,9 @@ func extractVerifiedCommand(result string) string {
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "TASK_COMPLETE:") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "TASK_COMPLETE:"))
+			// Shell widgets paste this into the command line: no control or
+			// bidi characters may ride along.
+			return strings.TrimSpace(shell.SanitizeForDisplay(strings.TrimPrefix(line, "TASK_COMPLETE:")))
 		}
 	}
 	return ""
@@ -867,7 +878,7 @@ func renderResult(result string, runID string, pack packs.Pack) string {
 
 	b.WriteString(titleStyle.Render("## Result"))
 	b.WriteString("\n")
-	b.WriteString(result)
+	b.WriteString(shell.SanitizeForDisplay(result))
 	b.WriteString("\n\n")
 	b.WriteString(ui.VerificationReceipt(status, runID, changedPaths, results))
 	b.WriteString("\n")
@@ -882,11 +893,20 @@ func renderResult(result string, runID string, pack packs.Pack) string {
 // spoofing. On any error (including no controlling terminal / CI) it denies.
 func approveMutation(target string) agent.ApproveFunc {
 	return func(command, cwd, riskLevel, reason string) bool {
+		reasonText := shell.SanitizeForDisplay(reason)
+		if riskLevel != "write" {
+			// One line, bounded: newlines could fake "command:" lines and a very
+			// long reason could scroll the real command out of view.
+			reasonText = strings.Join(strings.Fields(reasonText), " ")
+			if r := []rune(reasonText); len(r) > 400 {
+				reasonText = string(r[:400]) + "…"
+			}
+		}
 		desc := fmt.Sprintf("target:  %s\ncommand: %s\ncwd:     %s\nreason:  %s",
 			target,
 			shell.SanitizeForDisplay(command),
 			shell.SanitizeForDisplay(cwd),
-			shell.SanitizeForDisplay(reason),
+			reasonText,
 		)
 		if riskLevel == "write" {
 			ok, err := shell.ConfirmWithTTY("write_scoped_file", desc)
@@ -917,6 +937,25 @@ func snapshotRoot() string {
 	return filepath.Join(home, ".local", "share", "lnta", "snapshots")
 }
 
+// hasRollbackData reports whether a run directory holds something to undo
+// (a local manifest or a remote snapshot), so a later read-only run does not
+// become the "most recent run" that `lnta undo` reverts as a no-op.
+func hasRollbackData(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, "manifest.json")); err == nil {
+		return true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "remote_") {
+			return true
+		}
+	}
+	return false
+}
+
 // latestRunID returns the most recent run snapshot directory name, or "".
 func latestRunID() string {
 	root := snapshotRoot()
@@ -926,7 +965,7 @@ func latestRunID() string {
 	}
 	var latest string
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || !hasRollbackData(filepath.Join(root, e.Name())) {
 			continue
 		}
 		if e.Name() > latest {
@@ -938,6 +977,10 @@ func latestRunID() string {
 
 // runChat starts an interactive multi-turn REPL.
 func runChat() error {
+	if sshTarget != "" || localModelFlag != "" {
+		return agent.NewExitError(agent.ExitCodeGeneralError,
+			fmt.Errorf("chat mode does not support --ssh or --local; refusing to run on a different target than requested"))
+	}
 	fmt.Println("LNTA interactive chat. Type your prompt, or 'exit'/'quit' to leave.")
 	fmt.Println("Commands: /undo <run_id> | /packs | /reset | /exit")
 	fmt.Println()
@@ -965,7 +1008,11 @@ func runChat() error {
 			return nil
 		}
 		if input == "/packs" {
-			router, _ := packs.NewRouter(lnta.EmbeddedPacks, "packs/*.md", userConfigDir)
+			router, rerr := packs.NewRouter(lnta.EmbeddedPacks, "packs/*.md", userConfigDir)
+			if rerr != nil {
+				fmt.Printf("load packs: %v\n", rerr)
+				continue
+			}
 			for _, p := range router.AllPacks() {
 				fmt.Printf("  %-32s %s\n", p.ID, p.Name)
 			}
@@ -976,8 +1023,20 @@ func runChat() error {
 			fmt.Println("conversation context reset")
 			continue
 		}
+		if input == "/undo" {
+			fmt.Println("usage: /undo <run_id>")
+			continue
+		}
 		if strings.HasPrefix(input, "/undo ") {
 			runID := strings.TrimSpace(strings.TrimPrefix(input, "/undo"))
+			if runID != filepath.Base(runID) || runID == "." || runID == ".." {
+				fmt.Printf("undo failed: invalid run id %q\n", runID)
+				continue
+			}
+			if _, serr := os.Stat(filepath.Join(snapshotRoot(), runID)); serr != nil {
+				fmt.Printf("undo failed: no snapshot for run %q\n", runID)
+				continue
+			}
 			if err := sandbox.RollbackRun(runID); err != nil {
 				fmt.Printf("undo failed: %v\n", err)
 			} else {
@@ -1019,7 +1078,7 @@ func runPromptArgsWithHistory(prompt string, history []agent.ConversationTurn) (
 	}
 
 	fmt.Println(ui.StatusLine(pack.ID, "Running", "", false))
-	cfg, err := agent.LoadConfig()
+	cfg, err := agent.LoadConfigDir(userConfigDir)
 	if err != nil {
 		return "", 0, fmt.Errorf("config: %w", err)
 	}
@@ -1027,18 +1086,34 @@ func runPromptArgsWithHistory(prompt string, history []agent.ConversationTurn) (
 	if err != nil {
 		return "", 0, fmt.Errorf("llm client: %w", err)
 	}
-	o := agent.New(client, router,
-		agent.WithRunID(nextRunID()),
+	runID := nextRunID()
+	projectRoot, err := sandbox.ResolveProjectRoot(".")
+	if err != nil {
+		return "", 0, fmt.Errorf("resolve project root: %w", err)
+	}
+	// Without an executor carrying the pack's allowed_paths every
+	// write_scoped_file call would be refused.
+	executor := transport.NewLocalExecutor(runID, ".", pack.AllowedPaths, projectRoot)
+	opts := []agent.Option{
+		agent.WithRunID(runID),
 		agent.WithCWD("."),
+		agent.WithProjectRoot(projectRoot),
 		agent.WithApprove(approveMutation("local")),
 		agent.WithConfig(cfg),
 		agent.WithDryRun(dryRunMode),
+		agent.WithExecutor(executor),
 		agent.WithConversationHistory(history, cfg.MaxTokens),
-	)
+	}
+	if explainMode {
+		// Explain Mode promises no state mutation: honour it in chat too.
+		opts = append(opts, agent.WithAllowedTools([]string{"inspect_system", "complete_task"}))
+	}
+	o := agent.New(client, router, opts...)
 	ctx, cancel := agent.WithSignalCancellation()
 	defer cancel()
 	result, err := o.Run(ctx, prompt, "", false)
 	if err != nil {
+		o.SetExitCode(agent.DetermineExitCode(err, result, o.RunSummary()))
 		return "", cfg.MaxTokens, fmt.Errorf("run: %w", err)
 	}
 	code := agent.DetermineExitCode(nil, result, o.RunSummary())
