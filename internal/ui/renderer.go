@@ -9,9 +9,9 @@ package ui
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 
-	"charm.land/glamour/v2"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
 	"github.com/muesli/termenv"
@@ -196,23 +196,82 @@ func RenderMarkdown(content string, width int, color bool) (string, error) {
 	if width < 20 {
 		width = 20
 	}
-	style := "notty"
-	if color {
-		style = "dark"
+	var out strings.Builder
+	inCodeBlock := false
+	for _, rawLine := range strings.Split(strings.TrimSpace(content), "\n") {
+		line := strings.TrimRight(rawLine, " \t\r")
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inCodeBlock = !inCodeBlock
+			continue
+		}
+		if trimmed == "" {
+			out.WriteByte('\n')
+			continue
+		}
+
+		prefix := ""
+		style := markdownBodyStyle()
+		if inCodeBlock {
+			prefix = "    "
+			line = strings.TrimSpace(line)
+		} else {
+			switch {
+			case strings.HasPrefix(trimmed, "#"):
+				line = strings.TrimLeft(strings.TrimLeft(trimmed, "#"), " ")
+				style = markdownHeadingStyle(color)
+			case strings.HasPrefix(trimmed, ">"):
+				prefix = "│ "
+				line = strings.TrimSpace(strings.TrimLeft(trimmed, ">"))
+			case strings.HasPrefix(trimmed, "- "), strings.HasPrefix(trimmed, "* "), strings.HasPrefix(trimmed, "+ "):
+				prefix = "• "
+				line = strings.TrimSpace(trimmed[2:])
+			case markdownNumberedItem.MatchString(trimmed):
+				parts := strings.SplitN(trimmed, ". ", 2)
+				prefix = parts[0] + ". "
+				line = parts[1]
+			}
+			line = renderInlineMarkdown(line)
+		}
+
+		for i, wrapped := range wrapDisplayText(line, width-runewidth.StringWidth(prefix)) {
+			if i == 0 {
+				out.WriteString(prefix)
+			} else {
+				out.WriteString(strings.Repeat(" ", runewidth.StringWidth(prefix)))
+			}
+			out.WriteString(style.Render(wrapped))
+			out.WriteByte('\n')
+		}
 	}
-	renderer, err := glamour.NewTermRenderer(
-		glamour.WithWordWrap(width),
-		glamour.WithStandardStyle(style),
-	)
-	if err != nil {
-		return content, err
+	return strings.TrimSpace(out.String()), nil
+}
+
+var (
+	markdownNumberedItem = regexp.MustCompile(`^\d+\.\s+`)
+	markdownLink         = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+	markdownInlineCode   = regexp.MustCompile("`([^`]+)`")
+	markdownBold         = regexp.MustCompile(`\*\*(.+?)\*\*|__(.+?)__`)
+	markdownItalic       = regexp.MustCompile(`\*([^*]+)\*|_([^_]+)_`)
+)
+
+func renderInlineMarkdown(line string) string {
+	line = markdownLink.ReplaceAllString(line, "$1 ($2)")
+	line = markdownInlineCode.ReplaceAllString(line, "$1")
+	line = markdownBold.ReplaceAllString(line, "$1$2")
+	line = markdownItalic.ReplaceAllString(line, "$1$2")
+	return line
+}
+
+func markdownBodyStyle() lipgloss.Style {
+	return lipgloss.NewStyle()
+}
+
+func markdownHeadingStyle(color bool) lipgloss.Style {
+	if !color {
+		return lipgloss.NewStyle()
 	}
-	defer renderer.Close()
-	out, err := renderer.Render(content)
-	if err != nil {
-		return content, err
-	}
-	return strings.TrimSpace(out), nil
+	return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("12"))
 }
 
 // ---------------------------------------------------------------------------

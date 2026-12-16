@@ -1,5 +1,12 @@
 # Release Notes
 
+## v0.1.11 — 2026-12-16
+
+### CI and packaging
+- Fix strict pack validation by parameterizing fstab, Compose, and SSH/GPG verification against the selected target and installing the required desktop validator in CI.
+- Keep the release binary below the 15 MB CI limit by replacing the heavyweight Markdown renderer dependency with a lightweight width-aware terminal renderer.
+- Preserve plain output, narrow-width wrapping, common Markdown blocks, and TTY color behavior.
+
 ## v0.1.10 — 2026-12-16
 
 ### Performance

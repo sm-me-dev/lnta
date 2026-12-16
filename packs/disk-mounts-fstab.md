@@ -19,7 +19,7 @@ required_bins:
   - blkid
   - df
 context_cmd: lsblk --version && findmnt --version && blkid --version
-verify_cmd: findmnt --verify --fstab /etc/fstab && echo "fstab syntax OK"
+verify_cmd: findmnt --verify --fstab "${target}" && echo "fstab syntax OK"
 ---
 # Disk Mounts and fstab
 

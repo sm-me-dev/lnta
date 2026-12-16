@@ -33,6 +33,23 @@ func TestRenderMarkdownPlainOutputWrapsAndOmitsColor(t *testing.T) {
 	}
 }
 
+func TestRenderMarkdownFormatsCommonBlocksWithoutMarkupNoise(t *testing.T) {
+	got, err := RenderMarkdown("# Findings\n\n**Top result** uses `ss` and [the docs](https://example.test).\n\n- first\n1. second\n\n```sh\nss -tulpn\n```", 40, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Findings", "Top result", "ss", "the docs", "https://example.test", "• first", "1. second", "    ss -tulpn"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("rendered markdown missing %q: %q", want, got)
+		}
+	}
+	for _, marker := range []string{"# Findings", "**Top result**", "```"} {
+		if strings.Contains(got, marker) {
+			t.Errorf("rendered markdown retained syntax marker %q: %q", marker, got)
+		}
+	}
+}
+
 func TestEnforceColorProfileNoColor(t *testing.T) {
 	// Set NO_COLOR=1
 	t.Setenv("NO_COLOR", "1")

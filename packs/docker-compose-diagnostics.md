@@ -15,7 +15,7 @@ required_bins:
   - docker
   - dmesg
 context_cmd: docker --version && docker compose version
-verify_cmd: docker compose config --quiet && echo "compose.yaml valid"
+verify_cmd: docker compose -f "${target}" config --quiet && echo "compose.yaml valid"
 ---
 # Docker Compose Diagnostics
 
