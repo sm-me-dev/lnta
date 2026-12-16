@@ -1,28 +1,28 @@
 Origin: sm-me-dev
 Label: LNTA Official APT Repository
 Codename: stable
-Date: Wed, 16 Dec 2026 12:25:49 UTC
+Date: Wed, 16 Dec 2026 20:13:42 UTC
 Architectures: amd64 arm64
 Components: main
 Description: Fast, kernel-sandboxed Linux natural-language terminal assistant
 MD5Sum:
- ab66fc22ad7be4f6c8486ea56756db7a 490 main/binary-amd64/Packages
- 135633a9133ed22057318cb47526d503 374 main/binary-amd64/Packages.gz
+ 8cf3f85a0c312a326eda1174454a8ea4 492 main/binary-amd64/Packages
+ 718a2ca6ac0a401e5b3122224aa9c0f6 377 main/binary-amd64/Packages.gz
  69e90a4b243811cd43aa64b3284c6b4d 168 main/binary-amd64/Release
- 31652bcf337a9a622d6d35f083888ad6 490 main/binary-arm64/Packages
- c3e563a2f4888af2a0e31398c500c8d6 377 main/binary-arm64/Packages.gz
+ 11acd3f20d61058b65d3a86c257cec62 492 main/binary-arm64/Packages
+ ffc8d712c5773281665c593ffcb07e8e 377 main/binary-arm64/Packages.gz
  f5b1c9bc270e9fc1eecb3dac4c605171 168 main/binary-arm64/Release
 SHA1:
- 329f58de9e356a1981bd5b6ea08fb7cf271d6ba2 490 main/binary-amd64/Packages
- 6a97731b2dd4a3260736b8d7ff880347e755892f 374 main/binary-amd64/Packages.gz
+ 4a3f477ada18f56c016d20c0eb138c6a55221138 492 main/binary-amd64/Packages
+ 68f3bddfef42e36a440a624f656297369d2ecbd2 377 main/binary-amd64/Packages.gz
  33d455b454ba11e9a1d2184b2cb5033bb7e8b650 168 main/binary-amd64/Release
- c9e8e69db26e8f7479b0a6fe0ad138ed8ba286cd 490 main/binary-arm64/Packages
- 27e5768ffac3eeeb5204684ab814114f4d732851 377 main/binary-arm64/Packages.gz
+ 4782c45e3dda12c2cefe5bb5bb21f0dccd8db156 492 main/binary-arm64/Packages
+ ef44fe76b8f4fb1a1ac927acff0ad2fe98c527fd 377 main/binary-arm64/Packages.gz
  24b27d4764188dd1ba765c685633244c2ab0ee0a 168 main/binary-arm64/Release
 SHA256:
- 642a72cd00c87d7ad1e93c5adf87e937285bf2c10b751e6237fd99212372f6ff 490 main/binary-amd64/Packages
- 1fd1ad5a7f965cda0f27480ac486e186073448d48972bce8873eae84b91b2bea 374 main/binary-amd64/Packages.gz
+ eb9b2505eb0a8123370b8323e11b8f02d43b61a950950a0da2754deaaca89ee2 492 main/binary-amd64/Packages
+ 1b95aa5bd1508a8c40714b7ef6481455d45fa8fe7e41c78b0ee4d687792a5088 377 main/binary-amd64/Packages.gz
  537121e202850547501376288cd719d72b27bef2dd5261aa53e2a5960b374e88 168 main/binary-amd64/Release
- 23897ff2ad20b6229fe22a531ffcae39b7264e770c5b2927d78c29973624ee04 490 main/binary-arm64/Packages
- d364ba9e99e7a8c78ab7c46d12b3dd3c272c004f6cb214623b14f145aa0891be 377 main/binary-arm64/Packages.gz
+ 7dffa15e5240a5f1b9a0b35dde992a7a999cdea20ee905b377c8eeff2b6706bf 492 main/binary-arm64/Packages
+ ebaf5076260c6b01b3704d3e7737d42bf9d62321af5ad8d5dab8a1b5045009cd 377 main/binary-arm64/Packages.gz
  45067859409edb1fa633b7078f6d331e785e0db6e71ac329317ef664d6c43b5f 168 main/binary-arm64/Release
