@@ -4,35 +4,35 @@ Hash: SHA512
 Origin: sm-me-dev
 Label: LNTA Official APT Repository
 Codename: stable
-Date: Wed, 16 Dec 2026 20:13:42 UTC
+Date: Wed, 16 Dec 2026 20:23:41 UTC
 Architectures: amd64 arm64
 Components: main
 Description: Fast, kernel-sandboxed Linux natural-language terminal assistant
 MD5Sum:
- 8cf3f85a0c312a326eda1174454a8ea4 492 main/binary-amd64/Packages
- 718a2ca6ac0a401e5b3122224aa9c0f6 377 main/binary-amd64/Packages.gz
+ 06b5c5ee1301bf62f64265bf6368e649 492 main/binary-amd64/Packages
+ 6e96daea8b17f98c15beb0e123b408bc 377 main/binary-amd64/Packages.gz
  69e90a4b243811cd43aa64b3284c6b4d 168 main/binary-amd64/Release
- 11acd3f20d61058b65d3a86c257cec62 492 main/binary-arm64/Packages
- ffc8d712c5773281665c593ffcb07e8e 377 main/binary-arm64/Packages.gz
+ 693560f7615cf83a8d0a2c0153dc378b 492 main/binary-arm64/Packages
+ a9b907b65bbe4fb4da901837b5c57c73 376 main/binary-arm64/Packages.gz
  f5b1c9bc270e9fc1eecb3dac4c605171 168 main/binary-arm64/Release
 SHA1:
- 4a3f477ada18f56c016d20c0eb138c6a55221138 492 main/binary-amd64/Packages
- 68f3bddfef42e36a440a624f656297369d2ecbd2 377 main/binary-amd64/Packages.gz
+ c20dd3b5b3fd82192487de90ecb9ad1540b179aa 492 main/binary-amd64/Packages
+ 5415f3526b6a2cda69ae3fb071ea058fdda1a2bd 377 main/binary-amd64/Packages.gz
  33d455b454ba11e9a1d2184b2cb5033bb7e8b650 168 main/binary-amd64/Release
- 4782c45e3dda12c2cefe5bb5bb21f0dccd8db156 492 main/binary-arm64/Packages
- ef44fe76b8f4fb1a1ac927acff0ad2fe98c527fd 377 main/binary-arm64/Packages.gz
+ fecd8321f2ad371db769978f68c8f2a504a10e66 492 main/binary-arm64/Packages
+ 8d400de586f4ccb476af8c4bfd46bab0fa26d53d 376 main/binary-arm64/Packages.gz
  24b27d4764188dd1ba765c685633244c2ab0ee0a 168 main/binary-arm64/Release
 SHA256:
- eb9b2505eb0a8123370b8323e11b8f02d43b61a950950a0da2754deaaca89ee2 492 main/binary-amd64/Packages
- 1b95aa5bd1508a8c40714b7ef6481455d45fa8fe7e41c78b0ee4d687792a5088 377 main/binary-amd64/Packages.gz
+ 879bd0589ca6f7c04236d3fa1b1b9468bfb798073aed3a469f638320616411d4 492 main/binary-amd64/Packages
+ b5dbeb6b83f00319014a354629fbbb1adc883a3c19028a20a15255240d8c7bed 377 main/binary-amd64/Packages.gz
  537121e202850547501376288cd719d72b27bef2dd5261aa53e2a5960b374e88 168 main/binary-amd64/Release
- 7dffa15e5240a5f1b9a0b35dde992a7a999cdea20ee905b377c8eeff2b6706bf 492 main/binary-arm64/Packages
- ebaf5076260c6b01b3704d3e7737d42bf9d62321af5ad8d5dab8a1b5045009cd 377 main/binary-arm64/Packages.gz
+ e0d8048515b9dce4a517e1bfddb12ba760e937ff4b6e67d3b36d0ba0ace46754 492 main/binary-arm64/Packages
+ 75b26f72575c4d6c7f870e53dceb0503aa1399eb2cbb7d1096bfe3dc122f6888 376 main/binary-arm64/Packages.gz
  45067859409edb1fa633b7078f6d331e785e0db6e71ac329317ef664d6c43b5f 168 main/binary-arm64/Release
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQRFv+e1ZsJPmE7wD2ruAXihGAUL2wUCayLw9gAKCRDuAXihGAUL
-2xBIAP4sx2OgL/0dxm0mnMYnbjUV/gjPOEcd113yvwzOJZTLWQD/RxPMDnI8ynJ6
-FCTvyNXd3srHpmY7aYRIM8U1M0zMuA0=
-=Z2oY
+iHUEARYKAB0WIQRFv+e1ZsJPmE7wD2ruAXihGAUL2wUCayLzTQAKCRDuAXihGAUL
+22JpAQCS+p3eplfj24XdW3Cz5Hzakt6ZFm9EpTGSp8VCfsdWlQEA1/3rHGyp/nGW
+37gPim6oLteU/4IdVHcuwpZuKH25lgE=
+=8NLg
 -----END PGP SIGNATURE-----
