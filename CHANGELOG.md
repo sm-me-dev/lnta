@@ -1,5 +1,33 @@
 # Release Notes
 
+## v0.1.8 — 2026-12-16
+
+### Security
+
+- Landlock fallback: a working directory or project root of `/` no longer grants the whole filesystem; `/proc`, `/run`, `/dev` and the host `/tmp` are never granted through a broad directory rule, and masked credential paths that are symlinks are denied at their resolved target.
+- Remote (`--ssh`) sandbox: credential masks now mirror the local list and are applied only to paths that exist; previously every remote command failed when any masked directory was absent. Remote commands no longer reject the CLI's relative working directory.
+- Chat mode now honours `--explain` (no mutation tools), refuses `--ssh`/`--local` instead of silently running locally against a remote provider, uses `--config`, and gets the same executor and `allowed_paths` as one-shot runs.
+- `write_scoped_file` no longer returns or stores the diff of files inside credential-masked locations (`~/.ssh`, `~/.gnupg`, ...); the human approver still sees it.
+- Approval prompts: `mutate_system` reasons are single-line and bounded; model text rendered to the terminal and pasted by shell widgets is sanitized of control and bidi characters.
+- A certified `TASK_COMPLETE` result can no longer be reclassified by phrases inside the model's summary.
+- Credentials file is forced to mode 0600 on rewrite; additional credential files (`.pgpass`, `.my.cnf`, `.s3cfg`, `.boto`, agent config directories) are masked; audit redaction covers common provider tokens and JSON-style secrets; exported session files are 0600/0700.
+
+### Correctness
+
+- Backend selection no longer scans the current directory, so a symlink in an unrelated repository stops downgrading bubblewrap to Landlock.
+- Landlock helper propagates the wrapped command's real exit status.
+- `lnta --local "<prompt>"` runs the prompt instead of printing help; `--local` keeps piped stdin and refuses `--ssh`.
+- `lnta undo` skips runs with nothing to undo, rejects unknown run ids, and Time Machine rollback no longer reports success as failure.
+- Failed remote rollbacks keep their snapshot for retry instead of deleting the backups.
+- MCP server: non-zero command exits return their output, notifications get no reply, `ping` is answered, Ctrl-C works while idle, and the reported version is the real one.
+- `inspect_system` rejects `query` with project scope; `mutate_system` rejects an empty command.
+- Pack validator: valid JSON output, `--strict` fails on warnings, and `--run-context-cmd` works; user packs load from the documented `~/.config/lnta/packs/`.
+- Fixes to `git-repo-hygiene` and `ssh-gpg-permissions` pack commands, systemd and container detection, bash `lnta fix` capture, quoted `Exec=` paths, and malformed `config.yaml` no longer ignored; keyless local Ollama works.
+
+### Known limitations
+
+- See `docs/adr/0001-host-scope-and-sandbox-hidden-state.md` (host-scope project credentials; verifiers that need root or the user bus).
+
 ## v0.1.7 — 2026-10-27
 
 ### Host diagnostics
