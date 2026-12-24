@@ -148,6 +148,45 @@ func TestDecodeBatchedInspectArgumentsAreBoundedAndExclusive(t *testing.T) {
 	}
 }
 
+func TestRunLoopReturnsInvalidInspectArgumentsToModel(t *testing.T) {
+	llm := &mockLLM{scenarios: [][]openai.ChatCompletionStreamResponse{
+		{toolCallResponse("inspect_system", `{"scope":"host","commands":["a","b","c","d","e"]}`)},
+		{toolCallResponse("complete_task", `{"outcome":"blocked","summary":"retry with a smaller batch"}`)},
+	}}
+	o := New(llm, nil)
+	inspectCalls := 0
+	tools := toolByName(CoreTools())
+	inspect := tools["inspect_system"]
+	inspect.Func = func(context.Context, json.RawMessage, ToolDeps) (string, error) {
+		inspectCalls++
+		return "unexpected execution", nil
+	}
+	tools["inspect_system"] = inspect
+	o.tools = tools
+
+	result, err := o.runLoop(context.Background(), "system", "user", packs.Pack{})
+	if err != nil {
+		t.Fatalf("runLoop returned error: %v", err)
+	}
+	if inspectCalls != 0 {
+		t.Fatalf("inspect_system executed %d times for invalid args", inspectCalls)
+	}
+	if !strings.HasPrefix(result, "TASK_BLOCKED:") {
+		t.Fatalf("result = %q", result)
+	}
+	requests := llm.requestsCopy()
+	if len(requests) != 2 {
+		t.Fatalf("provider requests = %d, want 2", len(requests))
+	}
+	if len(requests[1].Messages) == 0 {
+		t.Fatal("second request has no messages")
+	}
+	last := requests[1].Messages[len(requests[1].Messages)-1]
+	if last.Role != openai.ChatMessageRoleTool || !strings.Contains(last.Content, "TOOL_ERROR: inspect_system allows at most 4 commands") {
+		t.Fatalf("invalid tool result was not returned to the model: %+v", last)
+	}
+}
+
 func TestOptionalProviderParametersAreSentOnlyWhenConfigured(t *testing.T) {
 	for _, tc := range []struct {
 		name string

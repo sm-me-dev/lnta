@@ -640,6 +640,10 @@ func (o *Orchestrator) runLoop(ctx context.Context, systemPrompt, userPrompt str
 		completed := false
 		for _, idx := range order {
 			p := pending[idx]
+			if err := decodeToolArgs(p.name, p.args); err != nil {
+				toolResults = append(toolResults, toolResultMessage(p.id, "", err))
+				continue
+			}
 			if p.name == "mutate_system" {
 				key, keyErr := mutateInvocationKey([]byte(p.args), o.cwd)
 				if keyErr != nil {
@@ -989,9 +993,6 @@ func validateStreamedToolCalls(order []int, pending map[int]*streamingToolCall, 
 		var object map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(call.args), &object); err != nil || object == nil {
 			return fmt.Errorf("arguments for tool %q must be a JSON object", call.name)
-		}
-		if err := decodeToolArgs(call.name, call.args); err != nil {
-			return err
 		}
 		if call.name == "mutate_system" || call.name == "write_scoped_file" {
 			key := call.name + ":" + string(call.args)
