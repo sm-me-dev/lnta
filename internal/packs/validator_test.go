@@ -147,6 +147,39 @@ Body`
 	}
 }
 
+func TestValidatePack_ValidAllowedPathsDoNotWarn(t *testing.T) {
+	pack := `---
+id: test-allowed-paths
+name: Test Allowed Paths
+triggers:
+  - test
+allowed_paths:
+  - "/etc/fstab"
+  - "~/.config/lnta/*.md"
+required_bins: []
+context_cmd: true
+verify_cmd: true
+---
+Body`
+	tmpDir := t.TempDir()
+	tmpFile := filepath.Join(tmpDir, "allowed-paths.md")
+	if err := os.WriteFile(tmpFile, []byte(pack), 0o644); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+
+	config := DefaultValidatorConfig()
+	result, err := ValidatePack(tmpFile, config)
+	if err != nil {
+		t.Fatalf("ValidatePack: %v", err)
+	}
+
+	for _, w := range result.Warnings {
+		if w.Field == "allowed_paths" {
+			t.Fatalf("unexpected allowed_paths warning: %s", w.Message)
+		}
+	}
+}
+
 func TestValidatePack_MissingVerifyCmdPlaceholder(t *testing.T) {
 	pack := `---
 id: test-verify
@@ -326,6 +359,29 @@ func TestFormatValidationResults(t *testing.T) {
 	}
 	if !strings.Contains(output, "WARN") {
 		t.Error("output should contain WARN")
+	}
+}
+
+func TestFormatValidationResultsRespectsInfoSeverity(t *testing.T) {
+	results := []ValidationResult{
+		{
+			PackID: "info-pack",
+			Path:   "/path/to/info.md",
+			Valid:  true,
+			Issues: []ValidationIssue{},
+			Warnings: []ValidationIssue{
+				{Severity: SeverityInfo, Field: "verify_cmd", Message: "informational only"},
+			},
+		},
+	}
+
+	output := FormatValidationResults(results, DefaultValidatorConfig())
+
+	if !strings.Contains(output, "INFO:") {
+		t.Error("output should label info-level warnings as INFO")
+	}
+	if strings.Contains(output, "WARN:") {
+		t.Error("output should not label info-level warnings as WARN")
 	}
 }
 

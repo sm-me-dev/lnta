@@ -185,4 +185,4 @@ ssh -G myserver
 
 ## Verification
 
-The `verify_cmd` checks that `~/.ssh` is `0700` and the primary private key (`~/.ssh/id_ed25519`) is `0600`. After fixing permissions, run `ssh -G <host>` to verify SSH config parses correctly, and `ssh-keygen -lf <key>` to verify key files are readable and valid. For GPG, run `gpg --list-secret-keys` to confirm keyring access works.
+The `verify_cmd` validates the supplied target: `*.pub` files must be `0644`, all other files `0600`, and the target's parent directory `0700` (for example `~/.ssh` for `~/.ssh/id_ed25519`). After fixing permissions, run `ssh -G <host>` to verify SSH config parses correctly, and `ssh-keygen -lf <key>` to verify key files are readable and valid. For GPG, run `gpg --list-secret-keys` to confirm keyring access works.

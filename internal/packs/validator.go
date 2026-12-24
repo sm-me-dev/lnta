@@ -335,38 +335,15 @@ func validateAllowedPathsGlobs(pack *Pack, result *ValidationResult) {
 			})
 		}
 
-		// Test glob syntax by matching against a sample path
-		// We expand ~ to a temp path for testing
-		testPath := expandPathForGlobTest(glob)
-		if matched, err := filepath.Match(glob, testPath); err != nil {
+		if _, err := filepath.Match(glob, ""); err != nil {
 			result.Issues = append(result.Issues, ValidationIssue{
 				Severity: SeverityError,
 				Field:    "allowed_paths",
 				Message:  fmt.Sprintf("invalid glob pattern %q: %v", glob, err),
 				PackID:   pack.ID,
 			})
-		} else if !matched {
-			// This is OK - glob might be for a different structure
-			result.Warnings = append(result.Warnings, ValidationIssue{
-				Severity: SeverityInfo,
-				Field:    "allowed_paths",
-				Message:  fmt.Sprintf("glob %q does not match test path %q (may be OK if targeting different paths)", glob, testPath),
-				PackID:   pack.ID,
-			})
 		}
 	}
-}
-
-// expandPathForGlobTest expands ~ in a glob to a testable path.
-func expandPathForGlobTest(glob string) string {
-	if strings.HasPrefix(glob, "~/") {
-		home, _ := os.UserHomeDir()
-		if home != "" {
-			return home + glob[1:]
-		}
-	}
-	// For absolute paths, return a dummy path under /tmp for testing
-	return "/tmp/test" + glob
 }
 
 // validateVerifyCmdPlaceholders checks that verify_cmd uses expected placeholders.
@@ -532,7 +509,14 @@ func FormatValidationResults(results []ValidationResult, config ValidatorConfig)
 			}
 		}
 		for _, w := range r.Warnings {
-			fmt.Fprintf(&b, "  WARN:  [%s] %s\n", w.Field, w.Message)
+			prefix := "  WARN:  "
+			switch w.Severity {
+			case SeverityError:
+				prefix = "  ERROR: "
+			case SeverityInfo:
+				prefix = "  INFO:  "
+			}
+			fmt.Fprintf(&b, "%s[%s] %s\n", prefix, w.Field, w.Message)
 			if w.Suggestion != "" {
 				fmt.Fprintf(&b, "         → %s\n", w.Suggestion)
 			}
