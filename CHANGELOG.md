@@ -1,5 +1,11 @@
 # Release Notes
 
+## Unreleased
+
+### Terminal UX
+- Stream model thinking, intermediate response text, and the final summary live in interactive terminals with sanitized, bounded output.
+- Accept OpenAI-compatible providers that emit reasoning deltas in the `reasoning` field in addition to `reasoning_content`.
+
 ## v0.1.11 — 2026-12-16
 
 ### CI and packaging

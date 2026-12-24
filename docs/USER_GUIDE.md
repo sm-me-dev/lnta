@@ -382,9 +382,13 @@ fields above are sent only when configured because OpenAI-compatible proxies
 vary in which fields they accept. Leave them unset to preserve the provider's
 defaults. `stream_usage` is opt-in for the same compatibility reason.
 
-Interactive runs show a replaceable phase indicator. Detailed request timing,
-token counts, and tool commands appear only with `--verbose`. LNTA groups up to
-four independent read-only checks in one inspection call when that is useful.
+Interactive runs show a replaceable phase indicator and stream the model's
+thinking, intermediate response text, and final summary live to the terminal as
+they arrive. Streamed text is sanitized of terminal-control characters and
+capped per section. Piped, `--json`, and `--command-only` output stays clean;
+detailed request timing, token counts, and tool commands appear only with
+`--verbose`. LNTA groups up to four independent read-only checks in one
+inspection call when that is useful.
 
 ---
 

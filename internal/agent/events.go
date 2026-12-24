@@ -23,19 +23,24 @@ const (
 )
 
 const (
-	EventRunStart    EventKind = "run_start"
-	EventPhase       EventKind = "phase"
-	EventModelRequest EventKind = "model_request"
-	EventFirstToken  EventKind = "first_token"
-	EventModelDone   EventKind = "model_done"
-	EventToolStart   EventKind = "tool_start"
-	EventToolDone    EventKind = "tool_done"
-	EventRunDone     EventKind = "run_done"
-	EventVerbose     EventKind = "verbose"
+	EventRunStart      EventKind = "run_start"
+	EventPhase         EventKind = "phase"
+	EventModelRequest  EventKind = "model_request"
+	EventFirstToken    EventKind = "first_token"
+	EventThinkingDelta EventKind = "thinking_delta"
+	EventResponseDelta EventKind = "response_delta"
+	EventSummaryDelta  EventKind = "summary_delta"
+	EventModelDone     EventKind = "model_done"
+	EventToolStart     EventKind = "tool_start"
+	EventToolDone      EventKind = "tool_done"
+	EventRunDone       EventKind = "run_done"
+	EventVerbose       EventKind = "verbose"
 )
 
-// Event carries lightweight runtime telemetry to an Observer. It never carries
-// model reasoning text or raw tool output; only summaries and counts.
+// Event carries runtime telemetry and opt-in live streamed text to an
+// Observer. Streamed text is limited to incremental model output; raw tool
+// output and full tool arguments are never attached. Observers must sanitize
+// Text before writing it to a terminal.
 type Event struct {
 	Kind      EventKind
 	Timestamp time.Time
@@ -43,6 +48,7 @@ type Event struct {
 	Phase  string
 	Detail string
 	Status string
+	Text   string
 
 	Turn     int
 	MaxTurns int

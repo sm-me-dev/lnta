@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -210,7 +209,7 @@ func NewOpenAIClient(cfg *Config) (LLMClient, error) {
 	if timeout <= 0 {
 		timeout = 90 * time.Second
 	}
-	cliCfg.HTTPClient = &http.Client{Timeout: timeout}
+	cliCfg.HTTPClient = newStreamHTTPClient(timeout)
 	client := openai.NewClientWithConfig(cliCfg)
 	return &openaiClient{client: client}, nil
 }
@@ -222,7 +221,7 @@ func NewOpenAIClient(cfg *Config) (LLMClient, error) {
 func NewOllamaClient(model string) (LLMClient, error) {
 	cliCfg := openai.DefaultConfig("")
 	cliCfg.BaseURL = ollamaBaseURL
-	cliCfg.HTTPClient = &http.Client{Timeout: 90 * time.Second}
+	cliCfg.HTTPClient = newStreamHTTPClient(90 * time.Second)
 	client := openai.NewClientWithConfig(cliCfg)
 	// Override the default model so callers can use WithConfig(Model=model).
 	return &openaiClient{client: client}, nil
@@ -509,25 +508,51 @@ func (o *Orchestrator) runLoop(ctx context.Context, systemPrompt, userPrompt str
 
 		var firstTokenLatency time.Duration
 		firstTokenSeen := false
-		completion, err := collectStreamedCompletionDetailed(ctx, stream, func() {
-			firstTokenLatency = time.Since(requestStart)
-			if !firstTokenSeen {
-				firstTokenSeen = true
-				if o.stats.FirstTokenLatency == 0 {
-					o.stats.FirstTokenLatency = firstTokenLatency
+		summaryExtractors := make(map[int]*summaryExtractor)
+		completion, err := collectStreamedCompletionDetailed(ctx, stream, streamCallbacks{
+			onFirstToken: func() {
+				firstTokenLatency = time.Since(requestStart)
+				if !firstTokenSeen {
+					firstTokenSeen = true
+					if o.stats.FirstTokenLatency == 0 {
+						o.stats.FirstTokenLatency = firstTokenLatency
+					}
+					if o.runCollector != nil {
+						o.runCollector.RecordFirstToken(firstTokenLatency)
+					}
+					o.observe(Event{
+						Kind:       EventFirstToken,
+						Phase:      PhaseResponding,
+						Turn:       turn + 1,
+						MaxTurns:   o.maxTurns,
+						Duration:   firstTokenLatency,
+						FirstToken: firstTokenLatency,
+					})
 				}
-				if o.runCollector != nil {
-					o.runCollector.RecordFirstToken(firstTokenLatency)
+			},
+			onReasoning: func(text string) {
+				o.observe(Event{Kind: EventThinkingDelta, Text: text, Turn: turn + 1})
+			},
+			onContent: func(text string) {
+				o.observe(Event{Kind: EventResponseDelta, Text: text, Turn: turn + 1})
+			},
+			onToolCallDelta: func(index int, fullName, argsDelta, fullArgs string) {
+				if o.observer == nil || fullName != "complete_task" {
+					return
 				}
-				o.observe(Event{
-					Kind:       EventFirstToken,
-					Phase:      PhaseResponding,
-					Turn:       turn + 1,
-					MaxTurns:   o.maxTurns,
-					Duration:   firstTokenLatency,
-					FirstToken: firstTokenLatency,
-				})
-			}
+				ext := summaryExtractors[index]
+				if ext == nil {
+					ext = newSummaryExtractor()
+					summaryExtractors[index] = ext
+					if text := ext.Feed(fullArgs); text != "" {
+						o.observe(Event{Kind: EventSummaryDelta, Text: text, Turn: turn + 1})
+					}
+					return
+				}
+				if text := ext.Feed(argsDelta); text != "" {
+					o.observe(Event{Kind: EventSummaryDelta, Text: text, Turn: turn + 1})
+				}
+			},
 		})
 		if err != nil {
 			return "", err
@@ -835,11 +860,18 @@ type streamedCompletion struct {
 	reasoningChars int
 }
 
+type streamCallbacks struct {
+	onFirstToken    func()
+	onReasoning     func(string)
+	onContent       func(string)
+	onToolCallDelta func(index int, fullName, argsDelta, fullArgs string)
+}
+
 // collectStreamedCompletion preserves the original bounded-stream API for
 // tests and library callers. New callers should use the detailed variant so
 // they can observe first-token latency and provider-reported usage.
 func collectStreamedCompletion(ctx context.Context, stream ChatStream) (string, []int, map[int]*streamingToolCall, openai.FinishReason, error) {
-	completion, err := collectStreamedCompletionDetailed(ctx, stream, nil)
+	completion, err := collectStreamedCompletionDetailed(ctx, stream, streamCallbacks{})
 	if err != nil {
 		return "", nil, nil, "", err
 	}
@@ -848,10 +880,9 @@ func collectStreamedCompletion(ctx context.Context, stream ChatStream) (string, 
 
 // collectStreamedCompletionDetailed bounds retained completion data and closes
 // the stream immediately on malformed or oversized deltas. Tool execution
-// happens only after this function returns successfully. onFirstToken fires
-// once for the first non-empty content or reasoning delta; reasoning text is
-// counted, never retained or printed.
-func collectStreamedCompletionDetailed(ctx context.Context, stream ChatStream, onFirstToken func()) (streamedCompletion, error) {
+// happens only after this function returns successfully. Callbacks receive
+// live deltas after bounds checks; reasoning text is never retained in memory.
+func collectStreamedCompletionDetailed(ctx context.Context, stream ChatStream, callbacks streamCallbacks) (streamedCompletion, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -870,8 +901,8 @@ func collectStreamedCompletionDetailed(ctx context.Context, stream ChatStream, o
 			return
 		}
 		firstTokenSeen = true
-		if onFirstToken != nil {
-			onFirstToken()
+		if callbacks.onFirstToken != nil {
+			callbacks.onFirstToken()
 		}
 	}
 	var aggregateBytes int
@@ -909,11 +940,14 @@ func collectStreamedCompletionDetailed(ctx context.Context, stream ChatStream, o
 		if sr.Choices[0].FinishReason != "" {
 			finishReason = sr.Choices[0].FinishReason
 		}
-		if delta.ReasoningContent != "" {
-			reasoningChars += len(delta.ReasoningContent)
-		}
 		if delta.Content != "" || delta.ReasoningContent != "" || len(delta.ToolCalls) > 0 {
 			notifyFirstToken()
+		}
+		if delta.ReasoningContent != "" {
+			if !reserve(len(delta.ReasoningContent)) {
+				return fail(fmt.Errorf("provider response exceeded 8 MiB aggregate limit"))
+			}
+			reasoningChars += len(delta.ReasoningContent)
 		}
 		if len(delta.Content) > maxStreamedAssistantText-assistant.Len() {
 			return fail(fmt.Errorf("provider response exceeded 64 KiB text limit"))
@@ -921,7 +955,13 @@ func collectStreamedCompletionDetailed(ctx context.Context, stream ChatStream, o
 		if !reserve(len(delta.Content)) {
 			return fail(fmt.Errorf("provider response exceeded 8 MiB aggregate limit"))
 		}
+		if callbacks.onReasoning != nil && delta.ReasoningContent != "" {
+			callbacks.onReasoning(delta.ReasoningContent)
+		}
 		assistant.WriteString(delta.Content)
+		if callbacks.onContent != nil && delta.Content != "" {
+			callbacks.onContent(delta.Content)
+		}
 
 		for _, tc := range delta.ToolCalls {
 			if tc.Index == nil {
@@ -950,6 +990,9 @@ func collectStreamedCompletionDetailed(ctx context.Context, stream ChatStream, o
 			}
 			p.name += name
 			p.args += args
+			if callbacks.onToolCallDelta != nil {
+				callbacks.onToolCallDelta(idx, p.name, args, p.args)
+			}
 		}
 	}
 	_ = stream.Close()

@@ -14,11 +14,27 @@ import (
 	"github.com/sm-me-dev/lnta/internal/ui"
 )
 
-type verboseObserver struct{ out io.Writer }
+type verboseObserver struct {
+	out  io.Writer
+	live *ui.LiveWriter
+}
+
+func newVerboseObserver(out io.Writer) verboseObserver {
+	return verboseObserver{out: out, live: ui.NewLiveWriter(out)}
+}
 
 func (v verboseObserver) Observe(ev agent.Event) {
 	if v.out == nil {
 		return
+	}
+	if ev.Kind == agent.EventThinkingDelta || ev.Kind == agent.EventResponseDelta || ev.Kind == agent.EventSummaryDelta {
+		if v.live != nil {
+			v.live.WriteDelta(ev.Kind, ev.Text)
+		}
+		return
+	}
+	if v.live != nil && (ev.Kind == agent.EventModelDone || ev.Kind == agent.EventToolStart || ev.Kind == agent.EventToolDone || ev.Kind == agent.EventRunDone) {
+		v.live.End()
 	}
 	switch ev.Kind {
 	case agent.EventVerbose:
@@ -64,12 +80,13 @@ func safeDiagnostic(value string, maxRunes int) string {
 
 func runtimeObserver() (agent.Observer, *ui.Progress) {
 	if verboseOutput {
-		return verboseObserver{out: os.Stderr}, nil
+		return newVerboseObserver(os.Stderr), nil
 	}
 	if commandOnly || jsonOutput || os.Getenv("TERM") == "dumb" || !term.IsTerminal(os.Stderr.Fd()) {
 		return nil, nil
 	}
-	return nil, ui.NewProgress(os.Stderr)
+	progress := ui.NewProgress(os.Stderr)
+	return progress, progress
 }
 
 func printEnvironmentWarnings(pack packs.Pack, sys fingerprint.SystemContext) {
