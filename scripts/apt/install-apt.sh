@@ -98,7 +98,7 @@ if [ "${ACTUAL_KEY_FINGERPRINT}" != "${EXPECTED_KEY_FINGERPRINT}" ]; then
   error "Downloaded repository key does not match the pinned LNTA signing key."
   exit 1
 fi
-if ! gpg --batch --dearmor --output "${TMP_KEY}" "${TMP_ASC}"; then
+if ! gpg --batch --yes --dearmor --output "${TMP_KEY}" "${TMP_ASC}"; then
   error "Failed to dearmor repository key."
   exit 1
 fi
