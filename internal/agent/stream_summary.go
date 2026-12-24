@@ -142,9 +142,10 @@ func (e *summaryExtractor) feed(b byte) {
 			return
 		}
 		e.state = summarySkippingPrimitive
-		if b == ',' {
+		switch b {
+		case ',':
 			e.state = summaryKeyOrEnd
-		} else if b == '}' {
+		case '}':
 			e.state = summaryDone
 		}
 	case summaryString:
